@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-sysdrone - ambient sonification of CPU and network activity (prototype).
+ambient-cpu - ambient sonification of CPU and network activity (prototype).
 
 Layers
   CPU, two modes (--cpu-mode):
@@ -16,11 +16,11 @@ Layers
              retransmits   -> glitch stutter
              link up/down  -> power sweep (any interface except lo, virtual ones included)
 
-Live:     python3 prototype/sysdrone.py                      (plays through pacat / aplay / pw-cat)
-          python3 prototype/sysdrone.py --cpu-mode machine --debug
-          python3 prototype/sysdrone.py --tui                (live per-channel meters on the terminal)
-Demo:     python3 prototype/sysdrone.py --simulate --render demo.wav --duration 60
-          python3 prototype/sysdrone.py --simulate --tui     (watch the scenario while hearing it)
+Live:     python3 prototype/ambient-cpu.py                      (plays through pacat / aplay / pw-cat)
+          python3 prototype/ambient-cpu.py --cpu-mode stream --debug
+          python3 prototype/ambient-cpu.py --tui                (live per-channel meters on the terminal)
+Demo:     python3 prototype/ambient-cpu.py --simulate --render demo.wav --duration 60
+          python3 prototype/ambient-cpu.py --simulate --tui     (watch the scenario while hearing it)
 
 Requires numpy and scipy. Linux only (reads /proc and /sys).
 """
@@ -503,12 +503,14 @@ def scan_links():
 
 class LiveSource:
     LINK_SCAN = 0.25  # seconds between carrier scans of all interfaces
+    STAT_EVERY = 4    # polls between /proc/stat reads (CPU is smoothed over >= 0.6 s; ~6 Hz is plenty)
     def __init__(self, iface=None, want_net=True):
         self.fixed_iface, self.want_net = iface, want_net
         self.iface = iface or (default_iface() if want_net else None)
         self.last_detect = time.monotonic()
         self.prev_stat = read_stat()
-        self.prev_t = time.monotonic()
+        self.prev_t = self.stat_t = time.monotonic()
+        self.polls, self.cpu = 0, (0.0, None, 0.0)  # last cpu, cores, ctxt; repeated between reads
         self.prev_net = self._net_snapshot()
         self.links = scan_links() if want_net else {}
         self.last_link_scan = time.monotonic()
@@ -531,15 +533,19 @@ class LiveSource:
         m = dict(cpu=0.0, cores=None, ctxt=0.0, rx_bps=0.0, tx_bps=0.0, rx_pps=0.0, tx_pps=0.0,
                  conns=0, retrans=0, link_event=None, link_iface=None, iface=self.iface)
 
-        (b1, t1), cores1, c1 = read_stat()
-        (b0, t0), cores0, c0 = self.prev_stat
-        self.prev_stat = ((b1, t1), cores1, c1)
-        if t1 > t0:
-            m["cpu"] = (b1 - b0) / (t1 - t0)
-        if len(cores1) == len(cores0):
-            m["cores"] = np.array([(b - pb) / (t - pt) if t > pt else 0.0
-                                   for (b, t), (pb, pt) in zip(cores1, cores0)])
-        m["ctxt"] = max(0, c1 - c0) / dt
+        if self.polls % self.STAT_EVERY == 0:
+            (b1, t1), cores1, c1 = read_stat()
+            (b0, t0), cores0, c0 = self.prev_stat
+            self.prev_stat = ((b1, t1), cores1, c1)
+            stat_dt, self.stat_t = max(now - self.stat_t, 1e-3), now
+            cpu = (b1 - b0) / (t1 - t0) if t1 > t0 else 0.0
+            cores = None
+            if len(cores1) == len(cores0):
+                cores = np.array([(b - pb) / (t - pt) if t > pt else 0.0
+                                  for (b, t), (pb, pt) in zip(cores1, cores0)])
+            self.cpu = (cpu, cores, max(0, c1 - c0) / stat_dt)
+        self.polls += 1
+        m["cpu"], m["cores"], m["ctxt"] = self.cpu
 
         if not self.want_net:
             return m
@@ -739,7 +745,7 @@ class Tui:
         cols = shutil.get_terminal_size((100, 24)).columns
         lines = []
         out_db = 20 * math.log10(max(out_rms, 1e-9))
-        lines.append(f"\x1b[1msysdrone\x1b[0m  {self.title}   self {self_pct:4.1f}% CPU")
+        lines.append(f"\x1b[1mambient-cpu\x1b[0m  {self.title}   self {self_pct:4.1f}% CPU")
         lines.append(f"{'master out':<16} {out_db:4.0f} \x1b[1m{self.bar((out_db + 60) / 60, self.BAR)}\x1b[0m"
                      f"  dBFS RMS (−60…0), peak {20 * math.log10(max(out_peak, 1e-9)):5.1f} dBFS")
         lines.append("")
@@ -769,7 +775,7 @@ class Tui:
 def open_player(sr, kind):
     cmds = {
         "pacat": ["pacat", "--format=s16le", f"--rate={sr}", "--channels=2", "--latency-msec=150",
-                  "--client-name=sysdrone", "--stream-name=sysdrone"],
+                  "--client-name=ambient-cpu", "--stream-name=ambient-cpu"],
         "aplay": ["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", str(sr), "-c", "2", "--buffer-time=200000"],
         "pw-cat": ["pw-cat", "--playback", "--raw", "--format", "s16", "--rate", str(sr),
                    "--channels", "2", "--latency", "150ms", "-"],
@@ -783,14 +789,14 @@ def open_player(sr, kind):
                 fcntl.fcntl(p.stdin.fileno(), 1031, 16384)  # F_SETPIPE_SZ
             except (OSError, ImportError):
                 pass
-            print(f"sysdrone: playing via {k}", file=sys.stderr)
+            print(f"ambient-cpu: playing via {k}", file=sys.stderr)
             return p
-    sys.exit("sysdrone: no player found (need pacat, aplay or pw-cat), or use --render")
+    sys.exit("ambient-cpu: no player found (need pacat, aplay or pw-cat), or use --render")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--cpu-mode", choices=["stream", "machine"], default="stream")
+    ap.add_argument("--cpu-mode", choices=["machine", "stream"], default="machine")
     ap.add_argument("--iface", help="network interface (default: the default-route one, re-checked every 5 s)")
     ap.add_argument("--no-net", action="store_true")
     ap.add_argument("--no-ctxt", action="store_true")
@@ -822,7 +828,7 @@ def main():
         src = LiveSource(args.iface, not args.no_net)
         ncores = len(read_stat()[1])
         if not args.no_net:
-            print(f"sysdrone: network interface = {src.iface}", file=sys.stderr)
+            print(f"ambient-cpu: network interface = {src.iface}", file=sys.stderr)
     eng = Engine(sr, args, ncores)
     poll = (lambda: src.poll(n / sr)) if args.simulate else src.poll
 

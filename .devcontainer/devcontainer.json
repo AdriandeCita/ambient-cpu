@@ -6,6 +6,7 @@
       "TZ": "${localEnv:TZ:America/Los_Angeles}",
       "CLAUDE_CODE_VERSION": "latest",
       "GIT_DELTA_VERSION": "0.18.2",
+      "RUST_VERSION": "stable",
       "ZSH_IN_DOCKER_VERSION": "1.2.0"
     }
   },
@@ -24,12 +25,16 @@
         "ms-python.pylint",
         "ms-python.python",
         "ms-python.vscode-pylance",
-        "ms-python.vscode-python-envs"
+        "ms-python.vscode-python-envs",
+        "rust-lang.rust-analyzer"
       ],
       "settings": {
         "editor.formatOnSave": true,
         "[python]": {
           "editor.defaultFormatter": "ms-python.autopep8"
+        },
+        "[rust]": {
+          "editor.defaultFormatter": "rust-lang.rust-analyzer"
         },
         "terminal.integrated.defaultProfile.linux": "zsh",
         "terminal.integrated.profiles.linux": {

@@ -80,7 +80,11 @@ for domain in \
     "statsig.com" \
     "marketplace.visualstudio.com" \
     "vscode.blob.core.windows.net" \
-    "update.code.visualstudio.com"; do
+    "update.code.visualstudio.com" \
+    "crates.io" \
+    "index.crates.io" \
+    "static.crates.io" \
+    "static.rust-lang.org"; do
     echo "Resolving $domain..."
     # Explicit +time/+tries so a dead resolver fails fast (~4s worst case
     # across 2 nameservers) instead of dig's default 5s*3tries per server.

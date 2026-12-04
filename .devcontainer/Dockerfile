@@ -27,12 +27,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   vim \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Project toolchain: the sysdrone prototype needs numpy and scipy.
+# Project toolchain: the ambient-cpu prototype needs numpy and scipy.
 RUN apt-get update && apt-get install -y --no-install-recommends \
   python3 \
   python3-numpy \
   python3-scipy \
   python3-pytest \
+  && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Native libraries for the Rust port's optional audio backends (cpal -> ALSA).
+# The C toolchain (gcc, make) Rust links with already comes with the node:22 base image.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+  pkg-config \
+  libasound2-dev \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Ensure default node user has access to /usr/local/share
@@ -64,6 +71,16 @@ RUN ARCH=$(dpkg --print-architecture) && \
 
 # Set up non-root user
 USER node
+
+# Rust toolchain for the port, installed per user with rustup. Done at build time, before
+# the firewall exists; at runtime the firewall allows crates.io and static.rust-lang.org.
+ARG RUST_VERSION=stable
+ENV RUSTUP_HOME=/home/node/.rustup
+ENV CARGO_HOME=/home/node/.cargo
+ENV PATH=/home/node/.cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path \
+  --profile minimal --default-toolchain ${RUST_VERSION} --component rustfmt,clippy,rust-src \
+  && rustc --version && cargo --version
 
 # Install global packages
 ENV NPM_CONFIG_PREFIX=/usr/local/share/npm-global

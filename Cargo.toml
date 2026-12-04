@@ -1,0 +1,24 @@
+[package]
+name = "ambient-cpu"
+version = "0.1.0"
+edition = "2021"
+description = "Ambient sonification of Linux CPU and network activity"
+license = "MIT"
+
+# The only dependency is the optional tray icon (pure Rust D-Bus, no system libraries).
+# Build with --no-default-features for a dependency-free binary without it: DSP, RNG, CLI
+# parsing and WAV output are hand-written, the few libc calls go through std's libc linkage
+# (see src/sys.rs), and ALSA is loaded at runtime (src/alsa.rs).
+[dependencies]
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"], optional = true }
+
+[features]
+default = ["tray"]
+tray = ["dep:ksni"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

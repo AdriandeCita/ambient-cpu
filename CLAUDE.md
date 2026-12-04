@@ -4,31 +4,39 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-sysdrone turns Linux CPU and network activity into an ambient soundscape. The project has two main parts:
-- `prototype/sysdrone.py` is a working Python prototype in a single file (dependencies in `prototype/requirements.txt`).
+ambient-cpu turns Linux CPU and network activity into an ambient soundscape. The project has three main parts:
+- `prototype/ambient-cpu.py` is a working Python prototype in a single file (dependencies in `prototype/requirements.txt`).
+- The Rust implementation at the repository root (`Cargo.toml`, `src/`) is the main one. It is at feature parity with the prototype, plus native ALSA output, netlink for interface counters and link events (`--no-netlink` falls back to procfs/sysfs like the prototype), a tray icon and pause (SPEC §3, §5, §7). Its only crate dependency is `ksni` (tray, default feature `tray`); `--no-default-features` builds without any.
 - `SPEC.md` is the design document. It covers sound mappings, metric sources, the architecture, the performance budget, the planned Rust port, the roadmap and open questions.
 
-**SPEC.md is the source of truth.** It records the exact constants the code uses, such as frequencies, dB levels, smoothing time constants and logmap ranges. Whenever you change a mapping or constant in `prototype/sysdrone.py`, update the matching section of SPEC.md (§4 for sound, §3 for metrics, §5 for the CLI). The reverse also applies.
+**SPEC.md is the source of truth.** It records the exact constants the code uses, such as frequencies, dB levels, smoothing time constants and logmap ranges. Whenever you change a mapping or constant in `src/` or `prototype/ambient-cpu.py`, update the matching section of SPEC.md (§4 for sound, §3 for metrics, §5 for the CLI) and the other implementation. The reverse also applies.
 
 ## Running
 
-Requires `numpy` and `scipy`. The devcontainer installs them as Debian packages; elsewhere use `pip install -r prototype/requirements.txt`.
+`make` builds `dist/ambient-cpu` in Docker (see `Makefile`, `Dockerfile`; no Docker in this devcontainer, so use cargo here).
 
 ```sh
-python3 prototype/sysdrone.py --simulate --render demo.wav --duration 60   # scripted 60 s scenario to WAV (no audio device needed)
-python3 prototype/sysdrone.py --simulate --out stdout > /dev/null           # exercise the realtime loop without a player
-python3 prototype/sysdrone.py --cpu-mode machine --debug                    # live, prints metrics + own CPU% once a second
-python3 prototype/sysdrone.py --simulate --out stdout --tui > /dev/null     # per-channel meters TUI, no player needed
+cargo build --release && cargo test --release                       # tests: filter designs vs scipy, RNG/tanh approximations
+target/release/ambient-cpu --simulate --render demo.wav --duration 60   # scripted 60 s scenario to WAV (no audio device needed)
+target/release/ambient-cpu --simulate --out stdout > /dev/null           # exercise the realtime loop without a player
+target/release/ambient-cpu --debug                                       # live: metrics, own CPU%, poll/render/write µs per block
+target/release/ambient-cpu --simulate --out stdout --tui > /dev/null     # per-channel meters TUI, no player needed
 ```
 
-There are no tests, linter config or build step. To check a change, render the `--simulate` scenario to WAV, because it is deterministic in structure though not seeded. Then compare levels and spectra before and after. SPEC.md gives reference measurements to check against:
-- §4.1: about 97% of the energy is above 600 Hz at idle, and about 90% is below 600 Hz at full load.
-- §4.5: about −33 dBFS RMS at idle and about −16 dBFS at full load.
-- §6: CPU use of about 2.5–3% of one core.
+The Python prototype takes the same flags (`python3 prototype/ambient-cpu.py ...`) and requires `numpy` and `scipy`. The devcontainer installs them as Debian packages; elsewhere use `pip install -r prototype/requirements.txt`.
 
-Live mode reads `/proc/net/*`, which only shows the reading process's network namespace. Inside this devcontainer, network metrics describe the container, not the host. Live mode also needs `pacat`, `aplay` or `pw-cat` to play audio. None of them are installed here, so use `--render` or `--out stdout`.
+To check a change to the sound, render the `--simulate` scenario to WAV, because it is deterministic in structure though not seeded. Then compare levels and spectra before and after. SPEC.md gives reference measurements to check against:
+- §4.1 (`--cpu-mode stream`; the default is `machine`): about 97% of the energy is above 600 Hz at idle, and about 90% is below 600 Hz at full load.
+- §4.5: about −32 dBFS RMS at idle and −18 dBFS at full load in `machine` mode (−33 / −16 in `stream`).
+- §6: CPU use of about 2.5–3% of one core for the prototype, and the side-by-side table for the Rust port. Absolute CPU % depends heavily on the machine, so compare both implementations on the same machine.
+
+To compare the two implementations, render both several times and comparing per-segment statistics. Neither is seeded, so samples never match.
+
+Live mode reads `/proc/net/*`, which only shows the reading process's network namespace. Inside this devcontainer, network metrics describe the container, not the host. Live playback needs an ALSA device (Rust) or `pacat`/`aplay`/`pw-cat`. There's no sound card or player here, so use `--render`, `--out stdout`, or ALSA's built-in devices: `--out alsa --device null` exercises the native path, and `--device "file:FILE=out.raw,FORMAT=raw"` captures what it plays. There is no D-Bus session bus either, so the tray can't be shown here: the program reports that and plays on, and `kill -USR1 <pid>` exercises pause/resume.
 
 ## Architecture
+
+The Rust port mirrors this structure module by module (`source.rs`, `layers.rs`, `engine.rs`, `tui.rs`, `dsp.rs`), with a `Metrics` struct in place of the dict.
 
 Control-rate/audio-rate split: each block of 2048 samples by default (about 43 ms at 48 kHz) does the following:
 1. It polls a source for a **metrics dict**.

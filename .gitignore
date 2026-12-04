@@ -19,3 +19,9 @@ __pycache__/
 .idea/
 *.swp
 .DS_Store
+
+# Rust build output
+/target/
+
+# Build artifacts (make)
+/dist/

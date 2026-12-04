@@ -1,0 +1,5 @@
+# The build only needs the crate itself
+*
+!Cargo.toml
+!Cargo.lock
+!src
