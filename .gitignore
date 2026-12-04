@@ -1,0 +1,21 @@
+# Python virtual environments (a venv created in the repo root, or in .venv/)
+/bin
+/include
+/lib
+/lib64
+/pyvenv.cfg
+.venv/
+venv/
+
+# Python build artifacts
+__pycache__/
+*.py[cod]
+
+# Rendered audio (e.g. --render demo.wav)
+*.wav
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
