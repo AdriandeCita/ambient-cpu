@@ -4,8 +4,9 @@ Ambient sonification of Linux system activity. You hear CPU and network load as 
 soundscape instead of watching graphs. Most of the time you stop noticing it; you notice when it
 changes.
 
-Status: the Rust implementation (repository root: `Cargo.toml`, `src/`) is the main one; see §7. The Python
-prototype (`prototype/ambient-cpu.py`) is kept at parity (same mappings, constants, CLI and TUI) for A/B comparison.
+Status: the Rust implementation (`Cargo.toml`, `src/`) is the main one; see §7. The Python
+prototype (`prototype/ambient-cpu.py`) is kept at parity in sound (same mappings, constants, CLI
+and TUI) for A/B comparison; ALSA output, netlink, the tray and the systemd unit are Rust only.
 
 ---
 
@@ -47,11 +48,12 @@ prototype (`prototype/ambient-cpu.py`) is kept at parity (same mappings, constan
 
 ## 3. Metric sources
 
-All are procfs or sysfs reads, sampled once per control block (~23 Hz by default), except
-`/proc/stat`, the most expensive read: it is read every 4th block (~6 Hz), and its rates (CPU,
-per-core, ctxt) are repeated for the blocks in between. CPU is smoothed with τ ≥ 0.6 s, so this is
+Metrics are sampled once per control block (~23 Hz by default), from procfs and, in the Rust
+implementation, netlink. The exceptions are `/proc/stat`, the most expensive read, which is read
+every 4th block (~6 Hz), with its rates (CPU,
+per-core, ctxt) repeated for the blocks in between, and link events (see the table). CPU is smoothed with τ ≥ 0.6 s, so this is
 inaudible; the network counters stay at block rate for their 30 ms attack. Rates are
-computed as counter deltas divided by the real elapsed `monotonic()` time. A counter that goes
+computed as counter deltas divided by the real elapsed monotonic time. A counter that goes
 backwards (reset, or interface re-created) produces a delta of 0.
 
 | Metric | Source | Notes |
@@ -63,11 +65,11 @@ backwards (reset, or interface re-created) produces a delta of 0.
 | rx/tx bytes and packets | Netlink `RTM_GETSTATS` (`IFLA_STATS_LINK_64`, by ifindex); `/proc/net/dev` in the prototype and with `--no-netlink` | Main interface only. One binary request/reply per block, no text parsing |
 | New TCP connections | `/proc/net/snmp` `Tcp: ActiveOpens + PassiveOpens` | **System-wide** (whole network namespace), not per interface |
 | TCP retransmits | `/proc/net/snmp` `Tcp: RetransSegs` | System-wide |
-| Link state | Netlink `RTMGRP_LINK` notifications (up = `IFF_UP` and `IFF_LOWER_UP`), collected every 4th block (≤ ~170 ms late); an `RTM_GETLINK` dump at start, on resume and when the socket overflows (`ENOBUFS`). Prototype and `--no-netlink`: `/sys/class/net/<if>/carrier` scanned every 0.25 s | **All interfaces except `lo`**, virtual ones included (VPN, Docker `veth*`/`docker0`/`br-*`, bridges). Read error or admin-down = down; an interface appearing with carrier up = up, vanishing while up = down. Each transition is one event; several in the same scan go out one per poll |
+| Link state | Netlink `RTMGRP_LINK` notifications (up = `IFF_UP` and `IFF_LOWER_UP`), collected every 4th block (≤ ~170 ms late); an `RTM_GETLINK` dump at start, on resume and when the socket overflows (`ENOBUFS`). Prototype and `--no-netlink`: `/sys/class/net/<if>/carrier` scanned every 0.25 s | **All interfaces except `lo`**, virtual ones included (VPN, Docker `veth*`/`docker0`/`br-*`, bridges). Admin-down, no carrier or (sysfs) a read error = down; an interface appearing while up = up, vanishing while up = down. Each transition is one event; several at once go out one per poll |
 
 **Known caveats**
-- **Network namespaces:** `/proc/net/*` only shows the namespace of the reading process. Run it
-  on the host, not inside a container or devcontainer.
+- **Network namespaces:** `/proc/net/*` and netlink only show the namespace of the reading
+  process. Run it on the host, not inside a container or devcontainer.
 - **Counting traffic twice:** when monitoring several interfaces in the future, traffic shows up
   on the VPN interface and the physical NIC, and also on Docker bridges and `veth` interfaces.
   Don't sum all interfaces naively (see §8).
@@ -123,7 +125,7 @@ A machine room.
 | packets/s (rx + tx) | `logmap(20, 5e4)^1.5 × 40` ticks/s | 4 ms sine blips at 4.6–6.6 kHz, −35 dB, panned by rx/tx share |
 | New TCP connections | Per new connection, max 4 per block | Sonar ping: glide 1500 → 1320 Hz, 260 ms, 40 ms decay, echo at 95 ms (×0.3), −30 dB |
 | TCP retransmits | Any delta > 0; cooldown 0.45 s; intensity `logmap(Δ, 1, 300)` | Glitch: 3–6 stutters of square-wave buzz (70–140 Hz) × crushed noise, 18–35 ms each with gaps between; level −31 + 7·intensity dB. The data hiss is ducked to 15% for the glitch's duration |
-| Link up / down | carrier transition on any interface (not only the main one) | 0.55 s harmonic sweep: 90 → 620 Hz swelling up on link up, 620 → 70 Hz decaying on link down, −24 dB |
+| Link up / down | link state transition on any interface (not only the main one, §3) | 0.55 s harmonic sweep: 90 → 620 Hz swelling up on link up, 620 → 70 Hz decaying on link down, −24 dB |
 
 ### 4.5 Master
 
@@ -162,8 +164,10 @@ LiveSource / SimSource ──poll()──► metrics dict ──► Engine.rende
   closes the stream (ALSA drained, player stdin closed), so the sound card can suspend. Metric
   polling stops; the process idles at ~2 wakeups/s and no measurable CPU. Resume re-baselines
   every counter, so the pause doesn't come out as one burst of pings or glitches, reopens the
-  output and fades in over one block. Exit and Ctrl-C fade out the same way. Without a session
-  bus or tray host it says so once and plays on. `--no-tray` disables it; building with
+  output and fades in over one block. Exit, Ctrl-C and SIGTERM fade out the same way and exit 0. Without a session
+  bus it says so and plays on without the icon; without a tray host yet (a login service can
+  start before the panel) it says so once and shows the icon when one appears
+  (`assume_sni_available`). `--no-tray` disables it; building with
   `--no-default-features` leaves it out entirely.
 - **TUI** (`--tui`): live per-channel meters drawn on stderr (ANSI, alternate screen, no
   extra dependency). One row per audible channel: stream CPU, or fan / blade tone / core voices
@@ -175,9 +179,10 @@ LiveSource / SimSource ──poll()──► metrics dict ──► Engine.rende
   network event kind has its own `OneShots` buffer for this. Sync: every block's snapshot is
   queued with the time it reaches the speaker (`t0 + samples_written / sr + lag`), and the
   newest due snapshot is drawn. `lag` defaults to 60 ms for ALSA or a player and 0 for `--out stdout`.
-  It costs about 0.2 ms per block (~0.5% of a core). It cannot be combined with `--render`.
-- **Rust port:** same structure, with `Metrics` (a struct) in place of the dict, and `link_event` as
-  `Option<LinkEvent>`. The procfs/sysfs files stay open and are re-read with `pread` at offset 0,
+  In the prototype it costs about 0.2 ms per block (~0.5% of a core). It cannot be combined with
+  `--render`.
+- **Rust implementation:** same structure, with `Metrics` (a struct) in place of the dict, and `link_event` as
+  `Option<LinkEvent>`. The procfs files stay open and are re-read with `pread` at offset 0,
   reopened on error. `--debug` additionally prints poll / render / write time per block
   (Rust: poll split into `/proc/stat`, route, links, interface counters and `/proc/net/snmp`).
 - **Simulation:** `--simulate` runs a scripted 60 s scenario (idle and browsing → CPU ramp and
@@ -197,16 +202,27 @@ LiveSource / SimSource ──poll()──► metrics dict ──► Engine.rende
 
 ## 6. Performance budget
 
-| | Prototype (measured) | Target (Rust) | Rust (measured) |
+| | Target | Prototype | Rust |
 |---|---|---|---|
-| CPU | ~2.5–3% of one core | < 0.5% of one core | 10–17× less than the prototype on the same machine (see below) |
-| RSS | ~100 MB (mostly numpy/scipy) | < 10 MB | ~3.5 MB |
-| Wakeups | ~23/s (control blocks) | ≤ 25/s | ~23/s |
-| Metric reads | 3–5 procfs files per block, plus one carrier file per interface every 0.25 s | Same, or netlink for interfaces | `/proc/net/snmp` per block and `/proc/stat` every 4th, kept open (`pread`); netlink for interface counters and link events |
+| CPU, % of one core | < 0.5% | ~2.5–3% on a fast desktop; 7.6–13.8% on the laptop below | ~0.9% on the laptop below; ~1.4% on a desktop, PipeWire's ALSA plugin thread included |
+| RSS | < 10 MB | ~100 MB (mostly numpy/scipy) | ~5 MB (~3.5 MB without the tray) |
+| Wakeups | ≤ 25/s | ~23/s (control blocks) | ~23/s; ~2/s while paused |
+| Metric reads per block | | `/proc/net/dev`, `/proc/net/snmp`, `/proc/stat` every 4th, route every 5 s; carrier files every 0.25 s | `/proc/net/snmp`, `/proc/stat` every 4th, kept open (`pread`); netlink stats request; link events every 4th |
 
-Side-by-side on one machine (Ryzen 5 4500U laptop, `schedutil`, in a devcontainer; `--out stdout`,
-20–40 s after warm-up), % of one core. Live rows are with `/proc/stat` read every 4th block; before
-that change, Rust measured 0.75% (stream) and 1.05% (machine):
+The CPU target is not met in absolute terms, but what is left is mostly per-wakeup cost, not work:
+a process that runs ~1% of the time does so on a cold cache at low clock, so rendering takes
+~70–80 µs per block in batch (`--render`) and 2–3× that in realtime, and every syscall costs
+several µs. That is why halving poll time shows less in the total CPU % than in the per-block
+figures, and why the number of syscalls per block matters more than their individual cost.
+
+**Desktop** (6 cores, PipeWire, ALSA `default`, Wi-Fi, machine mode; `--debug` per-thread
+breakdown): ~1.4% of a core, of which the main thread ~1.15% and PipeWire's ALSA plugin thread
+~0.2%. Per block: metric reads ~125 µs (`/proc/net/snmp` ~55, netlink interface counters ~33,
+`/proc/stat` ~30 amortised, links ~2), render ~260 µs, ALSA write ~65 µs. Before netlink and the
+single-`pread` reads (§7) it was ~1.5%, with metric reads ~215 µs. Stream mode is ~0.1 points lower.
+
+**Side-by-side** on one machine (Ryzen 5 4500U laptop, `schedutil`, in a devcontainer; `--out
+stdout`, 20–40 s after warm-up), % of one core, measured before ALSA output and netlink:
 
 | | Python | Rust |
 |---|---|---|
@@ -215,35 +231,20 @@ that change, Rust measured 0.75% (stream) and 1.05% (machine):
 | live, stream | 7.6% | 0.77% |
 | live, machine (6 cores) | 10.3% | 0.65–0.82% |
 
-On a real desktop (6 cores, PipeWire, ALSA `default`, Wi-Fi; `--debug` per-thread breakdown),
-Rust uses 1.5% in machine mode and 1.4% in stream mode. Of that, 1.3% is the main thread
-(per block: metric reads ~215 µs, render ~255 µs, ALSA write ~55 µs) and 0.19% is PipeWire's ALSA
-plugin thread. Metric reads (~0.5% of a core) were the largest part that code could still reduce.
-With netlink (§7) and procfs files read with one `pread` instead of two, the same desktop measures
-~1.4% (main thread ~1.15%, PipeWire plugin thread 0.2%; per block: metric reads ~125 µs, of which
-`/proc/net/snmp` ~55, interface counters ~33, `/proc/stat` ~30 amortised; render ~260 µs, write ~65 µs).
-
-This laptop runs the prototype ~3× slower than the reference figure above, so the Rust port
-should land around 0.25–0.35% on that reference machine; re-measure there. Per block (2048
-samples) in live mode, metric reads take ~100 µs: `/proc/stat` ~100 µs per read (~25 µs per
-block amortised), `/proc/net/dev` + `/proc/net/snmp` ~70 µs, the link scan ~20 µs amortised.
-Rendering is ~70–80 µs in batch (`--render`) and 2–3× that in realtime, because a process that runs
-1% of the time does so on a cold cache at low clock. That per-wakeup overhead is why halving poll
-time shows less in the total CPU % than in the per-block figures.
-
 Power: an open audio stream keeps the PipeWire graph and the sound card's codec awake, which
 matters on laptops (see open questions).
 
-## 7. Rust port
+## 7. Rust implementation
 
-Repository root (`Cargo.toml`, `src/`). The only crate dependency is `ksni` for the tray icon, a
+`Cargo.toml`, `src/`. The only crate dependency is `ksni` for the tray icon, a
 pure-Rust D-Bus stack needing no system libraries, behind the default `tray` feature: about 2.4 MB
 binary and +1.3 MB RSS. `cargo build --release --no-default-features` gives a dependency-free
 ~550 KB binary without the tray. `--target x86_64-unknown-linux-musl` gives a static binary. `make` builds
 `dist/ambient-cpu` in Docker (`Dockerfile`: Rust on Debian bookworm, so hosts need glibc ≥ 2.35;
 BuildKit cache mounts for the registry and `target/`; a `scratch` stage exports only the binary),
 so building needs no host toolchain. `make test` runs `cargo test` there; `make native` builds with
-a local toolchain. Same CLI as the prototype (§5), plus native ALSA output. `cargo test` checks the filter
+a local toolchain; `make install` installs the binary and the systemd user unit. Same CLI as the
+prototype (§5), plus native ALSA output, netlink and the tray. `cargo test` checks the filter
 designs against `scipy.signal.butter` and the approximations below.
 
 **Done**
@@ -254,9 +255,9 @@ designs against `scipy.signal.butter` and the approximations below.
   players. The static musl binary can't `dlopen`, so it always uses the players. ALSA was chosen
   over `pipewire-rs` (needs libpipewire headers and clang to build) and `cpal` (needs libasound
   headers and pkg-config, and uses ALSA underneath anyway). Measured with the `null` device against
-  a `cat` stand-in player: about 0.1–0.17 points of a core less. On a real desktop the saving is
-  one process, one pipe copy and its wakeups; the ALSA→PipeWire/Pulse plugin then does in-process
-  what `pacat` did. Not yet measured on a desktop.
+  a `cat` stand-in player: about 0.1–0.17 points of a core less. On a desktop the saving is one
+  process, one pipe copy and its wakeups; PipeWire's ALSA plugin thread then does in-process what
+  `pacat` did, at ~0.2% of a core (§6).
 - Butterworth filters designed as in scipy (bilinear transform with prewarping). The order-2
   band-pass runs as two biquad sections, each normalised to unity gain at the band centre; all
   filters are transposed direct form II, like `lfilter`, and keep their state while coefficients move.
@@ -266,8 +267,12 @@ designs against `scipy.signal.butter` and the approximations below.
   core (three interleaved 30 s pairs, ALSA `null`). Hot, a `RTM_GETSTATS` round trip is ~1.6 µs
   against ~3.1 µs for reading `/proc/net/dev`; idle link-event checks are ~0.3 µs. What matters at
   this duty cycle is the number of syscalls per cold wakeup, which is why link events are collected
-  every 4th block rather than every block. Procfs files are now read with one `pread` (a short read
-  means EOF), which helps both paths.
+  every 4th block rather than every block. Procfs files are read with one `pread` (a short read
+  means EOF) instead of two, which helps both paths.
+- `systemd/ambient-cpu.service`: a user unit tied to `graphical-session.target`
+  (`Restart=on-failure` after 5 s), installed by `make install` into `~/.local/bin` and
+  `~/.config/systemd/user`. A login service can start before the panel, hence the tray's
+  wait-for-host behaviour (§5).
 - A/B against the prototype over repeated `--simulate` renders: per-segment RMS within the
   run-to-run spread (CPU layers alone within ~0.5 dB), same <600 Hz energy split (§4.1), rx/tx
   hiss band levels within 0.1 dB. Both are unseeded, so compare statistics, not samples.
@@ -283,8 +288,8 @@ designs against `scipy.signal.butter` and the approximations below.
 **Not done yet**
 - Metric collection on its own thread, with a lock-free hand-off to the audio callback, so audio
   keeps running when procfs reads stall under heavy load. Today one loop does both, as in the
-  prototype.
-- A `systemd --user` unit.
+  prototype. Low priority: at ~125 µs of reads per 43 ms block, stalls are not a problem in
+  practice, and a second thread would add its own wakeups.
 
 ## 8. Roadmap
 
@@ -293,13 +298,12 @@ designs against `scipy.signal.butter` and the approximations below.
    its own pan position (later possibly HRTF/binaural for front/back). Requires an interface
    selection policy to avoid counting traffic twice: physical NICs by default, VPN/tunnel
    interfaces as separate voices, ignore `lo`, `veth*`, `br-*`, `docker0` unless asked.
-3. ~~**Netlink**~~ done in the Rust port (§7): `RTM_GETSTATS` counters, `RTMGRP_LINK` events.
-4. **PSI** (`/proc/pressure/{cpu,io,memory}`) as stall indicators, possibly replacing or
+3. **PSI** (`/proc/pressure/{cpu,io,memory}`) as stall indicators, possibly replacing or
    complementing raw load.
-5. **Memory layer:** a slow "heaviness" (low drone, or overall muffling) driven by
+4. **Memory layer:** a slow "heaviness" (low drone, or overall muffling) driven by
    `MemAvailable` or memory PSI; swap-in/out (`/proc/vmstat` `pswpin/pswpout`) as discrete drips.
-6. Config file (TOML) for ranges, gains and layer enable flags; hot reload.
-7. Rust port leftovers (§7): metrics thread, `systemd --user` unit.
+5. Config file (TOML) for ranges, gains and layer enable flags; hot reload.
+6. Metrics thread (§7, low priority).
 
 ## 9. Open questions
 

@@ -1,0 +1,31 @@
+# systemd user unit: play ambient-cpu for the length of the desktop session.
+#
+#   make install                              binary to ~/.local/bin, this unit to ~/.config/systemd/user
+#   systemctl --user enable --now ambient-cpu start now and at every graphical login
+#   systemctl --user kill -s USR1 ambient-cpu pause / resume (or use the tray menu)
+#   journalctl --user -u ambient-cpu          its messages
+#
+# Exit in the tray menu stops it cleanly (exit 0), and it stays stopped until the next login or
+# `systemctl --user start ambient-cpu`. If it fails, for example because the sound server isn't up
+# yet, systemd restarts it after 5 s.
+
+[Unit]
+Description=ambient-cpu: CPU and network activity as an ambient soundscape
+# Started with the desktop session and stopped with it. Sessions that don't activate
+# graphical-session.target (some bare window managers): enable it with
+#   systemctl --user add-wants default.target ambient-cpu.service
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service pipewire-pulse.service wireplumber.service
+
+[Service]
+# `make install` rewrites this path when installing elsewhere (BINDIR=...). Add options here,
+# e.g. --volume -6 or --cpu-mode stream.
+ExecStart=%h/.local/bin/ambient-cpu
+Restart=on-failure
+RestartSec=5
+# SIGTERM fades out over one block and drains the output: well under a second.
+TimeoutStopSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target

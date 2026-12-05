@@ -4,9 +4,8 @@ Hear your Linux machine instead of watching graphs. ambient-cpu turns CPU and ne
 a quiet ambient soundscape. Most of the time you stop noticing it, and you notice when it changes:
 a busy build, a single pinned core, a big download, a flaky connection, a dropped link.
 
-It is written in Rust (this directory: [`Cargo.toml`](Cargo.toml), [`src/`](src/)). The original single-file
-Python prototype ([`prototype/ambient-cpu.py`](prototype/ambient-cpu.py)) has the same sound, options and TUI and is kept
-for comparison; the Rust version uses about a tenth of its CPU and a twentieth of its memory. The design, with every constant and mapping, is in [SPEC.md](SPEC.md).
+A single Rust binary with a tray icon, using about 1.5% of one core. The design, with every
+constant and mapping, is in [SPEC.md](SPEC.md).
 
 ## What you hear
 
@@ -24,35 +23,20 @@ for comparison; the Rust version uses about a tenth of its CPU and a twentieth o
 Each layer sits in its own frequency band (CPU low, crackle mid, network high) so they don't mask
 each other. Nothing beeps or alarms, so it is meant to run for hours.
 
-## Requirements
-
-- Linux (metrics come from `/proc` and `/sys`)
-- To build: Docker (or podman) and `make`, or a recent stable Rust toolchain
-- For live sound: `libasound` (ALSA), which plays natively and on PipeWire or PulseAudio desktops
-  goes to the sound server. If it can't be used, one of these player programs is used instead:
-  `pacat` (PulseAudio, or PipeWire through pipewire-pulse), `aplay` (ALSA) or `pw-cat` (PipeWire).
-  You need neither to render to a WAV file or to watch the TUI.
-
-## Install
+## Build
 
 ```sh
 git clone https://github.com/AdriandeCita/ambient-cpu.git && cd ambient-cpu
-make                       # builds dist/ambient-cpu in Docker; no Rust toolchain needed
+make                       # builds dist/ambient-cpu in Docker (or podman: make DOCKER=podman)
 ```
 
-The binary runs on hosts with glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+). Other
-targets: `make test` runs the tests in Docker; `make DOCKER=podman` uses podman;
-`make CARGO_FLAGS=--no-default-features` builds without the tray icon. With a local Rust
-toolchain, `make native` or `cargo build --release` (binary in `target/release/`) does the same
-without Docker.
+No Rust toolchain needed. With one, `make native` builds the same without Docker. `make test` runs
+the tests; `make CARGO_FLAGS=--no-default-features` leaves out the tray icon.
 
-For a single static binary, build with `--target x86_64-unknown-linux-musl`; it can't load
-libasound, so it always uses a player program. `libasound2` is on practically every desktop; players
-come from `pulseaudio-utils` (`pacat`), `alsa-utils` (`aplay`) or `pipewire-bin` (`pw-cat`).
-
-The Python prototype needs Python 3 with `numpy` and `scipy` (`pip install -r
-prototype/requirements.txt`, or `python3-numpy python3-scipy` on Debian/Ubuntu) and takes the same
-options: replace `dist/ambient-cpu` with `python3 prototype/ambient-cpu.py` in the examples below.
+Runs on Linux with glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+). Sound goes through
+`libasound` (ALSA), present on practically every desktop and routed to PipeWire or PulseAudio
+there. Without it, ambient-cpu falls back to a player program: `pacat` (`pulseaudio-utils`),
+`aplay` (`alsa-utils`) or `pw-cat` (`pipewire-bin`). Rendering to WAV and the TUI need neither.
 
 ## Quick start
 
@@ -80,10 +64,32 @@ dist/ambient-cpu --cpu-mode stream  # water: a trickle at idle, a waterfall at f
 A ☢ icon appears in the system tray, with **Pause/Resume** and **Exit** in its menu. Pausing fades
 out and releases the sound card. `pkill -USR1 ambient-cpu` toggles pause too, e.g. from a hotkey.
 The tray needs a StatusNotifierItem host: KDE, XFCE, waybar and most panels have one; on GNOME,
-install the AppIndicator extension. Without one, ambient-cpu says so and plays on.
+install the AppIndicator extension. Without a session bus, ambient-cpu says so and plays on; if
+the panel starts after it, the icon appears once the panel is up.
 
 Press Ctrl-C (or use Exit) to stop. To check that it reacts, run something heavy, e.g. `stress -c 4`, a
 compile, or a large download.
+
+## Run at login
+
+`make install` copies the binary to `~/.local/bin` and a systemd user unit to
+`~/.config/systemd/user` (`PREFIX=` or `BINDIR=` to install elsewhere; the unit follows). It builds
+first if there is no `dist/ambient-cpu` yet; after changes, `make && make install` updates and
+restarts it.
+
+```sh
+make install
+systemctl --user enable --now ambient-cpu     # now, and at every graphical login
+systemctl --user kill -s USR1 ambient-cpu     # pause / resume, besides the tray menu
+journalctl --user -u ambient-cpu              # its messages
+make uninstall                                # stop, disable, remove
+```
+
+Options go on the `ExecStart=` line (`systemctl --user edit --full ambient-cpu`). Exit in the tray
+stops it until the next login; if it fails, e.g. because the sound server isn't up yet, systemd
+restarts it after 5 s. It is tied to `graphical-session.target`, which GNOME, KDE and most
+systemd-managed sessions activate; for a window manager that doesn't, use
+`systemctl --user add-wants default.target ambient-cpu.service` instead of `enable`.
 
 ## The TUI: see what you are hearing
 
@@ -156,15 +162,15 @@ dist/ambient-cpu --out stdout | pacat --format=s16le --rate=48000 --channels=2
 
 ## Caveats
 
-- **Containers:** `/proc/net/*` only shows the network namespace ambient-cpu runs in. Inside a
+- **Containers:** network metrics come from the network namespace ambient-cpu runs in. Inside a
   container or devcontainer you hear the container's traffic, not the host's. Run it on the host.
 - **New connections and retransmits** are counted system-wide, not per interface.
 - **Link sweeps** fire for every interface except `lo`, so starting or stopping a Docker
   container (its `veth` interface) or connecting a VPN is audible too. Traffic hiss and ticks
   still follow only the main interface.
 - **Power:** an open audio stream keeps the sound card awake, which costs some battery on laptops.
-- **Overhead:** the Python prototype uses about 2.5–3% of one core on a typical desktop (more on
-  slow machines), and the TUI adds about 0.5%. The Rust port uses about a tenth of that (SPEC §6).
+- **Overhead:** about 1.5% of one core on a desktop, the sound server's share included, and ~5 MB
+  of memory (SPEC §6).
 
 ## Troubleshooting
 
@@ -178,11 +184,14 @@ dist/ambient-cpu --out stdout | pacat --format=s16le --rate=48000 --channels=2
 
 ## Project
 
-- `prototype/ambient-cpu.py`: the Python prototype. It has metric sources, sound layers, the engine, the TUI and the CLI.
-- `prototype/requirements.txt`: its Python dependencies.
-- `Cargo.toml`, `src/`: the Rust implementation (`cargo build --release`), same CLI.
-- `SPEC.md`: the design document and source of truth for every mapping and constant, plus the
-  roadmap and the planned Rust port.
+- `src/`, `Cargo.toml`: the implementation.
+- `Makefile`, `Dockerfile`: the Docker build; `systemd/ambient-cpu.service`: the user unit.
+- `SPEC.md`: the design document and source of truth for every mapping and constant, plus
+  performance measurements and the roadmap.
+- `prototype/ambient-cpu.py`: the original single-file Python prototype, kept as a reference:
+  `python3 prototype/ambient-cpu.py`, needs `numpy` and `scipy` (`prototype/requirements.txt`).
+  Same sound and options, without ALSA, the tray or netlink (it reads procfs/sysfs and plays
+  through a player program).
 
 Not goals: threshold alerting, per-process attribution, eBPF, multi-host monitoring.
 

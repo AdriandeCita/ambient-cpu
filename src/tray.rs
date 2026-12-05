@@ -10,6 +10,9 @@ use ksni::menu::StandardItem;
 use ksni::{Icon, MenuItem, ToolTip, Tray};
 
 use crate::sys;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static HOST_MISSING_SAID: AtomicBool = AtomicBool::new(false);
 
 const SIZES: [i32; 5] = [16, 22, 24, 32, 48];
 
@@ -60,7 +63,12 @@ impl Tray for AppTray {
     }
 
     fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
-        true // the panel restarted or went away: keep playing, reappear when it's back
+        // No tray host yet (started before the panel, e.g. as a login service), or the panel
+        // restarted: keep playing, and show the icon once a host appears.
+        if !HOST_MISSING_SAID.swap(true, Ordering::Relaxed) {
+            eprintln!("ambient-cpu: no tray host yet; the icon appears when one starts (SIGUSR1 pauses)");
+        }
+        true
     }
 }
 
@@ -73,7 +81,7 @@ impl TrayIcon {
             playing: SIZES.iter().map(|&s| trefoil(s, false)).collect(),
             paused: SIZES.iter().map(|&s| trefoil(s, true)).collect(),
         };
-        match tray.spawn() {
+        match tray.assume_sni_available(true).spawn() {
             Ok(h) => Some(TrayIcon(h)),
             Err(e) => {
                 eprintln!("ambient-cpu: no tray icon ({e}); use Ctrl-C to quit, SIGUSR1 to pause");
