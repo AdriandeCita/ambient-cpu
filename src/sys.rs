@@ -30,6 +30,7 @@ const CLOCK_PROCESS_CPUTIME_ID: c_int = 2;
 const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
 const TIOCGWINSZ: c_ulong = 0x5413;
 const F_SETPIPE_SZ: c_int = 1031;
+const SIGHUP: c_int = 1;
 const SIGINT: c_int = 2;
 const SIGTERM: c_int = 15;
 const SIGUSR1: c_int = 10;
@@ -118,6 +119,7 @@ pub fn set_pipe_size(fd: c_int, bytes: c_int) {
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
+static RELOAD: AtomicBool = AtomicBool::new(false);
 static MAIN: OnceLock<std::thread::Thread> = OnceLock::new();
 
 extern "C" fn on_stop(_: c_int) {
@@ -128,14 +130,19 @@ extern "C" fn on_toggle(_: c_int) {
     PAUSED.fetch_xor(true, Ordering::Relaxed);
 }
 
+extern "C" fn on_reload(_: c_int) {
+    RELOAD.store(true, Ordering::Relaxed);
+}
+
 /// Ctrl-C / SIGTERM stop (the main loop fades out, restores the terminal and finishes files);
-/// SIGUSR1 toggles pause.
+/// SIGUSR1 toggles pause; SIGHUP reloads the config file.
 pub fn install_signal_handlers() {
     let _ = MAIN.set(std::thread::current());
     unsafe {
         signal(SIGINT, on_stop as extern "C" fn(c_int) as usize);
         signal(SIGTERM, on_stop as extern "C" fn(c_int) as usize);
         signal(SIGUSR1, on_toggle as extern "C" fn(c_int) as usize);
+        signal(SIGHUP, on_reload as extern "C" fn(c_int) as usize);
     }
 }
 
@@ -163,5 +170,16 @@ pub fn paused() -> bool {
 #[cfg_attr(not(feature = "tray"), allow(dead_code))] // used by the tray
 pub fn toggle_pause() {
     PAUSED.fetch_xor(true, Ordering::Relaxed);
+    wake_main();
+}
+
+/// True once per reload request (SIGHUP or the tray), then cleared.
+pub fn take_reload() -> bool {
+    RELOAD.swap(false, Ordering::Relaxed)
+}
+
+#[cfg_attr(not(feature = "tray"), allow(dead_code))] // used by the tray
+pub fn request_reload() {
+    RELOAD.store(true, Ordering::Relaxed);
     wake_main();
 }

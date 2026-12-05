@@ -1,14 +1,14 @@
 //! Sums the layers, applies master gain and the tanh soft limiter, and emits s16le stereo.
 
 use crate::dsp::{db, fast_tanh, Rng, Smooth};
-use crate::layers::{Channel, Cpu, Crackle, MachineCpu, Net, StreamCpu};
+use crate::layers::{Channel, Cpu, Crackle, Mix, Net};
 use crate::source::Metrics;
 
+/// Which layers exist; fixed for the life of the engine. (The CPU layer always does; its
+/// noise bed, `cpu-mode`, is part of the `Mix`.)
 pub struct Config {
-    pub machine: bool,
-    pub ctxt: Option<(f64, f64)>,
+    pub ctxt: bool,
     pub net: bool,
-    pub volume_db: f64,
 }
 
 pub struct Engine {
@@ -18,7 +18,9 @@ pub struct Engine {
     net: Option<Net>,
     load: Smooth,
     cores: Option<Vec<f64>>,
+    mix: Mix,
     master: f64,
+    master_to: f64,
     fade: f64,
     fade_to: f64,
     pub out_rms: f64,
@@ -29,15 +31,18 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(sr: f64, cfg: &Config, ncores: usize, rng: &mut Rng) -> Self {
+    pub fn new(sr: f64, cfg: &Config, mix: Mix, ncores: usize, rng: &mut Rng) -> Self {
+        let master = db(mix.volume_db);
         Engine {
             sr,
-            cpu: if cfg.machine { Cpu::Machine(MachineCpu::new(sr, ncores, rng.fork())) } else { Cpu::Stream(StreamCpu::new(sr, rng.fork())) },
-            crackle: cfg.ctxt.map(|(lo, hi)| Crackle::new(sr, lo, hi, rng.fork())),
+            cpu: Cpu::new(sr, ncores, rng.fork()),
+            crackle: cfg.ctxt.then(|| Crackle::new(sr, rng.fork())),
             net: cfg.net.then(|| Net::new(sr, rng.fork())),
             load: Smooth::new(0.8, 1.6, 0.0),
             cores: None,
-            master: db(cfg.volume_db),
+            mix,
+            master,
+            master_to: master,
             fade: 1.0,
             fade_to: 1.0,
             out_rms: 0.0,
@@ -50,17 +55,23 @@ impl Engine {
 
     pub fn channels(&self) -> Vec<Channel> {
         let mut rows = Vec::with_capacity(12);
-        match &self.cpu {
-            Cpu::Stream(c) => c.channels(&mut rows),
-            Cpu::Machine(c) => c.channels(&mut rows),
-        }
+        self.cpu.channels(self.mix.bed, &mut rows);
         if let Some(c) = &self.crackle {
             c.channels(&mut rows);
         }
         if let Some(c) = &self.net {
             c.channels(&mut rows);
         }
+        for row in &mut rows {
+            row.muted = self.mix.g(row.id) == 0.0;
+        }
         rows
+    }
+
+    /// New channel gains, cpu-mode, ranges and volume (config reload). Gains ramp over the next block.
+    pub fn set_mix(&mut self, mix: Mix) {
+        self.master_to = db(mix.volume_db);
+        self.mix = mix;
     }
 
     /// The last rendered block as interleaved s16le stereo bytes.
@@ -97,21 +108,20 @@ impl Engine {
         self.r.clear();
         self.r.resize(n, 0.0);
         let (l, r) = (&mut self.l[..], &mut self.r[..]);
-        match &mut self.cpu {
-            Cpu::Stream(c) => c.render(load, l, r),
-            Cpu::Machine(c) => c.render(load, self.cores.as_deref(), l, r),
-        }
+        let mix = &self.mix;
+        self.cpu.render(load, self.cores.as_deref(), mix, l, r);
         if let Some(c) = &mut self.crackle {
-            c.render(m.ctxt, l, r);
+            c.render(m.ctxt, mix, l, r);
         }
         if let Some(c) = &mut self.net {
-            c.render(m, l, r);
+            c.render(m, mix, l, r);
         }
         self.bytes.resize(4 * n, 0);
         let (mut ss, mut peak) = (0.0, 0.0f64);
         let (f0, df) = (self.fade, (self.fade_to - self.fade) / n as f64);
+        let (m0, dm) = (self.master, (self.master_to - self.master) / n as f64);
         for (i, ((frame, &a), &b)) in self.bytes.as_chunks_mut::<4>().0.iter_mut().zip(l.iter()).zip(r.iter()).enumerate() {
-            let g = self.master * (f0 + df * i as f64);
+            let g = (m0 + dm * i as f64) * (f0 + df * i as f64);
             let (ya, yb) = (fast_tanh(a * g), fast_tanh(b * g)); // soft limiter
             ss += ya * ya + yb * yb;
             peak = peak.max(ya.abs()).max(yb.abs());
@@ -119,6 +129,7 @@ impl Engine {
             frame[2..].copy_from_slice(&((yb * 32767.0) as i16).to_le_bytes());
         }
         self.fade = self.fade_to;
+        self.master = self.master_to;
         self.out_rms = (ss / (2 * n) as f64).sqrt();
         self.out_peak = peak;
     }

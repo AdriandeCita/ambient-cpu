@@ -3,6 +3,7 @@
 #   make install                              binary to ~/.local/bin, this unit to ~/.config/systemd/user
 #   systemctl --user enable --now ambient-cpu start now and at every graphical login
 #   systemctl --user kill -s USR1 ambient-cpu pause / resume (or use the tray menu)
+#   systemctl --user reload ambient-cpu       re-read ~/.config/ambient-cpu/config.toml
 #   journalctl --user -u ambient-cpu          its messages
 #
 # Exit in the tray menu stops it cleanly (exit 0), and it stays stopped until the next login or
@@ -18,9 +19,11 @@ PartOf=graphical-session.target
 After=graphical-session.target pipewire.service pipewire-pulse.service wireplumber.service
 
 [Service]
-# `make install` rewrites this path when installing elsewhere (BINDIR=...). Add options here,
-# e.g. --volume -6 or --cpu-mode stream.
+# `make install` rewrites this path when installing elsewhere (BINDIR=...). Settings belong in
+# ~/.config/ambient-cpu/config.toml, which a reload re-reads; options added here, e.g.
+# --volume -6, override that file.
 ExecStart=%h/.local/bin/ambient-cpu
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 # SIGTERM fades out over one block and drains the output: well under a second.

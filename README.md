@@ -11,16 +11,16 @@ constant and mapping, is in [SPEC.md](SPEC.md).
 
 | Channel | Driven by | Sound |
 |---|---|---|
-| **CPU**, `machine` mode (default) | total load, plus per-core load | fan noise and a blade tone that spin up with load, plus one soft tone per core. Together the core tones form a chord, so one busy core sounds like a single note and all cores busy sound like a full chord |
-| **CPU**, `stream` mode | total CPU load | a light trickle at idle that widens into a low, roaring waterfall at 100% |
-| **Crackle** | context switches/s | sparse relay-like clicks that get denser as the system churns |
+| **CPU** | total load, plus per-core load | a blade tone that spins up with load, plus one soft tone per core. Together the core tones form a chord, so one busy core sounds like a single note and all cores busy sound like a full chord |
+| **CPU bed** (`--cpu-mode`) | total CPU load | under the tones, either **water** (default): a light trickle at idle that deepens into a low, rushing torrent at 100%; or a **fan** whose whoosh spins up with load |
+| **Crackle** | context switches/s | sparse wooden knocks that get denser as the system churns |
 | **rx / tx hiss** | bytes/s received / sent | grainy "data" hiss: download on the left, upload on the right, upload a little higher in pitch |
 | **Packet ticks** | packets/s | tiny high ticks |
 | **Ping** | new TCP connections | a soft sonar ping |
 | **Glitch** | TCP retransmits | a short stutter, while the data hiss drops back |
 | **Sweep** | link up / down on any interface (Wi-Fi, Ethernet, VPN, Docker...) | a rising or falling sweep |
 
-Each layer sits in its own frequency band (CPU low, crackle mid, network high) so they don't mask
+Each layer sits in its own frequency band (CPU low, crackle low-mid, network high) so they don't mask
 each other. Nothing beeps or alarms, so it is meant to run for hours.
 
 ## Build
@@ -57,11 +57,11 @@ dist/ambient-cpu --simulate --render demo.wav --duration 60
 **2. Listen to your own machine.**
 
 ```sh
-dist/ambient-cpu                    # machine room, one tone per core; default network interface
-dist/ambient-cpu --cpu-mode stream  # water: a trickle at idle, a waterfall at full load
+dist/ambient-cpu                    # water bed + one tone per core; default network interface
+dist/ambient-cpu --cpu-mode fan     # a fan under the core tones instead of water
 ```
 
-A ☢ icon appears in the system tray, with **Pause/Resume** and **Exit** in its menu. Pausing fades
+A ☢ icon appears in the system tray, with **Pause/Resume**, **Reload config** and **Exit** in its menu. Pausing fades
 out and releases the sound card. `pkill -USR1 ambient-cpu` toggles pause too, e.g. from a hotkey.
 The tray needs a StatusNotifierItem host: KDE, XFCE, waybar and most panels have one; on GNOME,
 install the AppIndicator extension. Without a session bus, ambient-cpu says so and plays on; if
@@ -81,11 +81,13 @@ restarts it.
 make install
 systemctl --user enable --now ambient-cpu     # now, and at every graphical login
 systemctl --user kill -s USR1 ambient-cpu     # pause / resume, besides the tray menu
+systemctl --user reload ambient-cpu           # re-read the config file
 journalctl --user -u ambient-cpu              # its messages
 make uninstall                                # stop, disable, remove
 ```
 
-Options go on the `ExecStart=` line (`systemctl --user edit --full ambient-cpu`). Exit in the tray
+Settings go in the config file (see below). Options can also go on the `ExecStart=` line
+(`systemctl --user edit --full ambient-cpu`), where they override the file. Exit in the tray
 stops it until the next login; if it fails, e.g. because the sound server isn't up yet, systemd
 restarts it after 5 s. It is tied to `graphical-session.target`, which GNOME, KDE and most
 systemd-managed sessions activate; for a window manager that doesn't, use
@@ -102,7 +104,7 @@ dist/ambient-cpu --simulate --out stdout --tui > /dev/null   # meters only, no s
 
 ```
 channel            dB level            │20      100         1k          10k │ driven by
-cpu fan           -37 ███████▌         │▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒     ┊           ┊   │ load  22%  lowpass 354 Hz
+cpu water         -42 ██████▏          │        ┊      ▒▒▒▒▒▒▒          ┊   │ load   5%  band 366 Hz – 1.1 kHz
 cpu blade tone    -48 ████             │     ▒  ░  ░        ┊           ┊   │ 56 Hz + harmonics
 cpu core voices   -50 ███▏             │        ░ ░ ░░░ ░░░·░░          ┊   │ cores ▂▂▂▂▂▂▂▂
 ctxt crackle      -59 ▍                │        ┊         ░░░░░░░░░░    ┊   │    84.8k ctxt/s →  9.6 clicks/s
@@ -116,8 +118,7 @@ How to read it:
 - **dB / level**: how loud the channel actually is right now, measured from the audio itself.
   Short events (pings, glitches, clicks) fade out slowly on the meter so you can catch them.
 - **Strip** (20 Hz–20 kHz, log scale): where the channel sits in pitch, shaded by loudness. Dots
-  mark where a silent channel would sound. In `stream` mode, watch the CPU band open downward as
-  load rises.
+  mark where a silent channel would sound. Watch the water band open downward as load rises.
 - **Driven by**: the metric behind the sound.
 - The header shows the total output level, the peak, and ambient-cpu's own CPU use.
 
@@ -125,11 +126,57 @@ If the meters run slightly ahead of or behind the sound, adjust the assumed spea
 `--tui-lag MS`. The default is 60 for ALSA or a player and 0 for `--out stdout`. Bluetooth headphones
 typically need 150–250.
 
+## Config file
+
+Settings live in `~/.config/ambient-cpu/config.toml` (or `$XDG_CONFIG_HOME/ambient-cpu/`, or
+`--config FILE`). Start from [config.example.toml](config.example.toml), which lists every key with
+its default:
+
+```toml
+volume = -6
+mute = ["glitch"]          # or solo = ["water", "blade"] to hear only those
+
+[gain]                     # dB offsets per channel
+ticks = -3
+
+[range]                    # what counts as idle / busy, [lo, hi]
+ctxt = [8000, 400000]
+```
+
+Options on the command line override the file. To re-read it while running, send `SIGHUP`
+(`systemctl --user reload ambient-cpu`, `pkill -HUP ambient-cpu`) or pick **Reload config** in the
+tray menu. CPU mode, mute, solo, gains, ranges and volume change at once, without a click, so
+you can flip `cpu-mode` between `"water"` and `"fan"` to compare; the other keys (interface,
+rate, output, ...) need a restart, and the log says so. A mistake in the file
+is reported with its line number: at start, ambient-cpu exits; on a reload, it keeps the settings
+it has. The format is a subset of TOML (no inline tables or dotted keys; SPEC §5 has the details).
+
+## Hearing one channel at a time
+
+Some channels are hard to tell apart in the mix. Each TUI row is a channel with a short name:
+`water`, `fan`, `blade`, `cores`, `crackle`, `rx`, `tx`, `ticks`, `ping`, `glitch`, `sweep`, plus
+the groups `cpu`, `net` and `events`.
+
+```sh
+dist/ambient-cpu --simulate --tui --solo water                # only the water bed
+dist/ambient-cpu --simulate --tui --cpu-mode fan --solo fan   # only the fan (pick it as the bed first)
+dist/ambient-cpu --simulate --tui --solo net,ping             # rx and tx hiss, plus pings
+dist/ambient-cpu --simulate --tui --mute events               # everything but the event sounds
+dist/ambient-cpu --simulate --render blade.wav --solo blade   # one channel to a file
+dist/ambient-cpu --gain ticks=-6                              # one channel quieter
+```
+
+Muted rows in the TUI turn grey and say `off`. In a running instance, edit `solo`/`mute` in the
+config file and reload to switch channels while you listen.
+
 ## Options
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--cpu-mode machine\|stream` | `machine` | CPU sound: machine room with per-core tones, or water |
+| `--config FILE`, `--no-config` | `~/.config/ambient-cpu/config.toml` | config file to read (if present), or none |
+| `--mute LIST`, `--solo LIST` | | silence these channels, or play only these (comma-separated names or groups, see above) |
+| `--gain CH=DB` | | level offset for one channel, e.g. `--gain water=-3`; repeatable |
+| `--cpu-mode water\|fan` | `water` | noise bed under the CPU tones; a reload can switch it while running |
 | `--iface IF` | default-route interface | network interface to listen to (otherwise re-detected every 5 s) |
 | `--no-net`, `--no-ctxt` | | turn off the network layer / the crackle |
 | `--no-netlink` | | read interface counters and link state from procfs/sysfs instead of netlink |
@@ -153,8 +200,10 @@ dist/ambient-cpu --out stdout | pacat --format=s16le --rate=48000 --channels=2
 ## Tuning for your machine
 
 - **Crackle too busy or too quiet?** Context-switch rates vary a lot between machines. Run with
-  `--debug` and note `ctxt` at idle and under load, then set `--ctxt-lo` near your idle value and
-  `--ctxt-hi` near your busiest value.
+  `--debug` and note `ctxt` at idle and under load, then set `[range] ctxt = [lo, hi]` in the config
+  file (or `--ctxt-lo` / `--ctxt-hi`) with `lo` near your idle value and `hi` near your busiest value.
+  The network ranges (`net-bytes`, `net-packets`) are tunable the same way.
+- **One layer too loud?** `[gain]` in the config file, e.g. `water = -4`.
 - **Wrong network interface?** The startup message prints the interface in use. Pick another
   with `--iface wlan0`, for example.
 - **Too loud or quiet overall?** Use `--volume`, or your system mixer, where the stream shows up
@@ -179,18 +228,20 @@ dist/ambient-cpu --out stdout | pacat --format=s16le --rate=48000 --channels=2
 | `cannot open ALSA device 'default'` | no sound card or sound server reachable; try `--device pipewire` or `--device pulse` |
 | `no player found` | ALSA failed and no player program exists: install `pulseaudio-utils`, `alsa-utils` or `pipewire-bin`, or use `--render` / `--out stdout` |
 | `--tui draws on stderr, which is not a terminal` | don't redirect stderr when using `--tui` |
+| `error: .../config.toml:LINE: ...` | fix that line of the config file (`--no-config` starts without it) |
 | Network layer silent | check the interface name in the startup message, or whether you're inside a container |
 | Crackle constant / absent | tune `--ctxt-lo` / `--ctxt-hi` (see above) |
 
 ## Project
 
 - `src/`, `Cargo.toml`: the implementation.
-- `Makefile`, `Dockerfile`: the Docker build; `systemd/ambient-cpu.service`: the user unit.
+- `Makefile`, `Dockerfile`: the Docker build; `systemd/ambient-cpu.service`: the user unit;
+  `config.example.toml`: every config key with its default.
 - `SPEC.md`: the design document and source of truth for every mapping and constant, plus
   performance measurements and the roadmap.
 - `prototype/ambient-cpu.py`: the original single-file Python prototype, kept as a reference:
   `python3 prototype/ambient-cpu.py`, needs `numpy` and `scipy` (`prototype/requirements.txt`).
-  Same sound and options, without ALSA, the tray or netlink (it reads procfs/sysfs and plays
+  Same sound, options and config file, without ALSA, the tray or netlink (it reads procfs/sysfs and plays
   through a player program).
 
 Not goals: threshold alerting, per-process attribution, eBPF, multi-host monitoring.

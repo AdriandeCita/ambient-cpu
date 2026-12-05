@@ -3,12 +3,11 @@
 ambient-cpu - ambient sonification of CPU and network activity (prototype).
 
 Layers
-  CPU, two modes (--cpu-mode):
-    stream   noise band that widens down into the lows and gets louder with
-             load: a trickling stream at idle, a roaring waterfall at 100%.
-    machine  machine room: fan noise + blade tone spinning up with total load,
-             plus one quiet voice per core tuned to a harmonic-series chord.
-  Crackle    sparse relay-like clicks driven by context switches/s (/proc/stat ctxt).
+  CPU       a blade tone spinning up with total load, plus one quiet voice per core
+            tuned to a harmonic-series chord, over a noise bed (--cpu-mode):
+    water   brown noise: a trickle at idle that deepens into a rushing torrent (default)
+    fan     fan noise whose low-pass opens up with load
+  Crackle    sparse wooden knocks driven by context switches/s (/proc/stat ctxt).
   Network    one "main" interface (default route, or --iface):
              rx/tx bytes/s -> bit-crushed data hiss (rx left, tx right)
              packets/s     -> tiny high ticks
@@ -17,10 +16,13 @@ Layers
              link up/down  -> power sweep (any interface except lo, virtual ones included)
 
 Live:     python3 prototype/ambient-cpu.py                      (plays through pacat / aplay / pw-cat)
-          python3 prototype/ambient-cpu.py --cpu-mode stream --debug
+          python3 prototype/ambient-cpu.py --cpu-mode fan --debug
           python3 prototype/ambient-cpu.py --tui                (live per-channel meters on the terminal)
 Demo:     python3 prototype/ambient-cpu.py --simulate --render demo.wav --duration 60
           python3 prototype/ambient-cpu.py --simulate --tui     (watch the scenario while hearing it)
+Config:   ~/.config/ambient-cpu/config.toml (or --config FILE), the same file as the Rust
+          version's; command-line options override it, SIGHUP reloads it. One channel alone:
+          python3 prototype/ambient-cpu.py --simulate --solo fan --render fan.wav
 
 Requires numpy and scipy. Linux only (reads /proc and /sys).
 """
@@ -28,9 +30,11 @@ import argparse
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
+import tomllib
 import wave
 
 import numpy as np
@@ -141,11 +145,12 @@ class OneShots:
         return out
 
 
-def make_click(sr, length_ms, band, decay_ms):
-    n = int(sr * length_ms / 1000)
-    w = RNG.standard_normal(n)
-    b, a = butter(2, (band[0] / (sr / 2), band[1] / (sr / 2)), "bandpass")
-    w = lfilter(b, a, w) * np.exp(-np.arange(n) / (sr * decay_ms / 1000))
+def make_knock(sr, f, length_ms, decay_ms):
+    """Wood-block knock: damped sine at f plus a faster-decaying partial at 2.76 f (weight 0.18)."""
+    t = np.arange(int(sr * length_ms / 1000)) / sr
+    tau = decay_ms / 1000
+    w = np.sin(2 * np.pi * f * t) * np.exp(-t / tau) + 0.18 * np.sin(2 * np.pi * 2.76 * f * t) * np.exp(-t / (0.4 * tau))
+    w *= np.minimum(1, t / 0.0005)
     return w / np.max(np.abs(w))
 
 
@@ -161,8 +166,13 @@ def make_blip(sr, f, length_ms, decay_ms, f_end=None):
 
 # --------------------------------------------------------------------------- CPU layers
 
-class StreamCpu:
-    """Light noise band at idle, widening into the lows and getting louder with load."""
+# Bed constants (SPEC §4.1): (idle, full load).
+WATER_HP, WATER_LP, WATER_DB = (420, 30), (1100, 2000), (-42, -18)  # Hz 2nd-order HP, Hz 1st-order LP, dB
+FAN_LP, FAN_DB = (140, 1300), (-45, -21)  # Hz 2nd-order LP, dB
+
+
+class Water:
+    """Brown-noise water: a trickle at idle that deepens into a rushing torrent with load."""
 
     def __init__(self, sr):
         self.sr = sr
@@ -171,45 +181,74 @@ class StreamCpu:
         self.norm = Norm()
         self.flow, self.flow_target = Smooth(0.3), 0.0
         self.g = 0.0
-        self.level, self.load, self.f_hp, self.f_lp = 0.0, 0.0, 650.0, 1900.0  # for the TUI
+        self.level, self.load, self.f_hp, self.f_lp = 0.0, 0.0, WATER_HP[0], WATER_LP[0]  # for the TUI
 
-    def render(self, n, load, cores):
+    def render(self, n, load, mix):
         sr, dt = self.sr, n / self.sr
-        w = RNG.standard_normal((2, n))  # independent L/R = wide, enveloping
-        brown, self.brown_zi = lfilter([0.1], [1, -0.995], w, axis=1, zi=self.brown_zi)
-        # More brown body as load rises; light, airy noise near idle.
-        x = w * lerp(0.6, 0.25, load) + brown * lerp(0.2, 1.0, load)
-        self.load, self.f_hp, self.f_lp = load, explerp(650, 28, load), explerp(1900, 4200, load)
-        x = self.hp.process(x, self.f_hp, sr)  # band opens downward
-        x = self.lp.process(x, self.f_lp, sr)  # and a little upward
-        x = self.norm(x, dt)
+        self.load, self.f_hp, self.f_lp = load, explerp(*WATER_HP, load), explerp(*WATER_LP, load)
         # slow irregular swell, so it flows instead of hissing statically
         if RNG.random() < 0.08:
             self.flow_target = RNG.uniform(-1, 1)
         m = self.flow.step(self.flow_target, dt)
-        g = db(lerp(-40, -15, load)) * (1 + 0.2 * m)
-        out = x * ramp(self.g, g, n)
+        g = db(lerp(*WATER_DB, load)) * (1 + 0.25 * m) * mix.g("water")
+        if g == 0 and self.g == 0:  # not playing (other cpu-mode, or muted)
+            self.level = 0.0
+            return np.zeros((2, n))
+        w = RNG.standard_normal((2, n))  # independent L/R = wide, enveloping
+        brown, self.brown_zi = lfilter([0.1], [1, -0.995], w, axis=1, zi=self.brown_zi)
+        # Mostly brown (the body of the water), a little white for the surface.
+        x = w * lerp(0.35, 0.15, load) + brown * lerp(0.6, 1.0, load)
+        x = self.hp.process(x, self.f_hp, sr)  # band opens downward
+        x = self.lp.process(x, self.f_lp, sr)  # and a little upward
+        out = self.norm(x, dt) * ramp(self.g, g, n)
         self.g = g
         self.level = rms(out)
         return out
 
-    def channels(self):
-        """TUI rows: (group, label, rms, [(f_lo, f_hi, weight)], info)."""
-        return [("cpu", "cpu stream", self.level, [(self.f_hp, self.f_lp, 1.0)],
-                 f"load {self.load * 100:3.0f}%  band {hz(self.f_hp)} – {hz(self.f_lp)}")]
+    def channel(self):
+        return ("water", "cpu", "cpu water", self.level, [(self.f_hp, self.f_lp, 1.0)],
+                f"load {self.load * 100:3.0f}%  band {hz(self.f_hp)} – {hz(self.f_lp)}")
 
 
-class MachineCpu:
-    """Machine room: fan + blade tone for total load, one voice per core."""
+class Fan:
+    """Mostly-correlated noise (sounds like one source) whose low-pass spins up with load."""
+
+    def __init__(self, sr):
+        self.sr = sr
+        self.lp = StateFilter(2, "lowpass")
+        self.norm = Norm()
+        self.g = 0.0
+        self.level, self.load, self.f_lp = 0.0, 0.0, FAN_LP[0]  # for the TUI
+
+    def render(self, n, load, mix):
+        dt = n / self.sr
+        self.load, self.f_lp = load, explerp(*FAN_LP, load)
+        g = db(lerp(*FAN_DB, load)) * mix.g("fan")
+        if g == 0 and self.g == 0:
+            self.level = 0.0
+            return np.zeros((2, n))
+        w = RNG.standard_normal((2, n))
+        w = 0.75 * w[0:1] + 0.35 * w
+        out = self.norm(self.lp.process(w, self.f_lp, self.sr), dt) * ramp(self.g, g, n)
+        self.g = g
+        self.level = rms(out)
+        return out
+
+    def channel(self):
+        return ("fan", "cpu", "cpu fan", self.level, [(20, self.f_lp, 1.0)],
+                f"load {self.load * 100:3.0f}%  lowpass {hz(self.f_lp)}")
+
+
+class Cpu:
+    """The CPU layer: a noise bed (water or fan) and a blade tone for total load, one voice per core."""
 
     HARM = [2, 3, 4, 5, 6, 8, 10, 12, 15, 16, 20, 24]  # harmonic series of 55 Hz: always consonant
     BASE = 55.0
 
     def __init__(self, sr, ncores):
         self.sr = sr
-        self.lp = StateFilter(2, "lowpass")
-        self.norm = Norm()
-        self.fan_g = self.blade_g = 0.0
+        self.water, self.fan = Water(sr), Fan(sr)
+        self.blade_g = 0.0
         self.blade_ph = 0.0
         self.n = ncores
         idx = np.arange(ncores)
@@ -218,28 +257,20 @@ class MachineCpu:
         self.pans = 0.5 if ncores == 1 else 0.15 + 0.7 * idx / (ncores - 1)
         self.ph = RNG.uniform(0, 2 * np.pi, ncores)
         self.amp = np.zeros(ncores)
-        self.load, self.f_fan, self.f_blade = 0.0, 200.0, 36.0  # for the TUI
-        self.lv_fan = self.lv_blade = self.lv_cores = 0.0
+        self.f_blade = 36.0  # for the TUI
+        self.lv_blade = self.lv_cores = 0.0
         self.cores_in = np.zeros(ncores)
 
-    def render(self, n, load, cores):
-        sr, dt = self.sr, n / self.sr
-        # fan: mostly-correlated noise (sounds like one source), cutoff spins up with load
-        w = RNG.standard_normal((2, n))
-        w = 0.75 * w[0:1] + 0.35 * w
-        self.load, self.f_fan = load, explerp(200, 2600, load)
-        fan = self.norm(self.lp.process(w, self.f_fan, sr), dt)
-        g = db(lerp(-42, -18, load))
-        out = fan * ramp(self.fan_g, g, n)
-        self.fan_g = g
-        self.lv_fan = rms(out)
+    def render(self, n, load, cores, mix):
+        sr = self.sr
+        out = self.water.render(n, load, mix) + self.fan.render(n, load, mix)
 
         # blade-pass tone with a couple of harmonics
         f = self.f_blade = lerp(36, 125, load)
         ph = self.blade_ph + 2 * np.pi * f / sr * np.arange(1, n + 1)
         self.blade_ph = ph[-1] % (2 * np.pi)
         blade = np.sin(ph) + 0.35 * np.sin(2 * ph) + 0.12 * np.sin(3 * ph)
-        g = db(lerp(-50, -30, load))
+        g = db(lerp(-50, -30, load)) * mix.g("blade")
         blade = blade * ramp(self.blade_g, g, n)
         self.blade_g = g
         self.lv_blade = rms(blade)
@@ -247,7 +278,7 @@ class MachineCpu:
 
         # per-core voices
         if cores is not None and len(cores) == self.n:
-            tgt = db(-30) * np.clip(cores, 0, 1) ** 1.6 / math.sqrt(max(1, self.n / 4))
+            tgt = db(-30) * np.clip(cores, 0, 1) ** 1.6 / math.sqrt(max(1, self.n / 4)) * mix.g("cores")
             t = np.arange(1, n + 1)
             ph = self.ph[:, None] + 2 * np.pi * self.freqs[:, None] / sr * t[None, :]
             self.ph = ph[:, -1] % (2 * np.pi)
@@ -262,40 +293,41 @@ class MachineCpu:
             out += voices
         return out
 
-    def channels(self):
+    def channels(self, bed):
         f, rel = self.f_blade, self.amp / max(float(self.amp.max()), 1e-9)
         tones = [(fc, fc, r) for fc, r in zip(self.freqs, rel)]
         tones += [(2 * fc, 2 * fc, 0.45 * c * r) for fc, r, c in zip(self.freqs, rel, self.cores_in)]
         spark = "".join("▁▂▃▄▅▆▇█"[min(7, int(c * 8))] for c in self.cores_in)
-        return [("cpu", "cpu fan", self.lv_fan, [(20, self.f_fan, 1.0)],
-                 f"load {self.load * 100:3.0f}%  lowpass {hz(self.f_fan)}"),
-                ("cpu", "cpu blade tone", self.lv_blade, [(f, f, 1.0), (2 * f, 2 * f, 0.35), (3 * f, 3 * f, 0.12)],
+        return [(self.water if bed == "water" else self.fan).channel(),
+                ("blade", "cpu", "cpu blade tone", self.lv_blade, [(f, f, 1.0), (2 * f, 2 * f, 0.35), (3 * f, 3 * f, 0.12)],
                  f"{hz(f)} + harmonics"),
-                ("cpu", "cpu core voices", self.lv_cores, tones, f"cores {spark}")]
+                ("cores", "cpu", "cpu core voices", self.lv_cores, tones, f"cores {spark}")]
 
 
 class Crackle:
-    """Relay-like ticks; density follows context switches/s on a log scale."""
+    """Wooden knocks; density follows context switches/s on a log scale."""
 
-    def __init__(self, sr, lo, hi):
-        self.sr, self.lo, self.hi = sr, lo, hi
-        self.clicks = [make_click(sr, 7, (700, 4200), 1.1) for _ in range(10)]
+    def __init__(self, sr):
+        self.sr = sr
+        self.clicks = [make_knock(sr, 480 * (880 / 480) ** RNG.uniform(), 40, 9) for _ in range(10)]
         self.shots = OneShots()
         self.level = self.ctxt = self.density = 0.0  # for the TUI
 
-    def render(self, n, ctxt_rate):
-        x = logmap(ctxt_rate, self.lo, self.hi)
+    def render(self, n, ctxt_rate, mix):
+        x = logmap(ctxt_rate, *mix.ranges["ctxt"])
         density = 0.3 * 200 ** x  # 0.3/s at the low end ... 60/s at the high end
         self.ctxt, self.density = ctxt_rate, density
         for _ in range(RNG.poisson(density * n / self.sr)):
-            c = self.clicks[RNG.integers(len(self.clicks))] * db(-29) * RNG.uniform(0.4, 1.0)
-            self.shots.add(pan(c, RNG.uniform(0.15, 0.85)), int(RNG.integers(n)))
+            c = self.clicks[RNG.integers(len(self.clicks))] * db(-35) * RNG.uniform(0.4, 1.0) * mix.g("crackle")
+            p, off = RNG.uniform(0.15, 0.85), int(RNG.integers(n))
+            if mix.g("crackle") > 0:
+                self.shots.add(pan(c, p), off)
         out = self.shots.take(n)
         self.level = rms(out)
         return out
 
     def channels(self):
-        return [("ctxt", "ctxt crackle", self.level, [(700, 4200, 1.0)],
+        return [("crackle", "ctxt", "ctxt crackle", self.level, [(480, 880, 1.0), (1325, 2430, 0.18)],
                  f"{self.ctxt / 1e3:7.1f}k ctxt/s → {self.density:4.1f} clicks/s")]
 
 
@@ -355,10 +387,11 @@ class Net:
         env = env * np.minimum(1, (t[-1] - t) / 0.02)
         return s * env * db(-24)
 
-    def render(self, n, m):
+    def render(self, n, m, mix):
         sr, dt = self.sr, n / self.sr
-        lr = self.rx.step(logmap(m["rx_bps"], 2e3, 6e7), dt)
-        lt = self.tx.step(logmap(m["tx_bps"], 2e3, 6e7), dt)
+        rg = mix.ranges
+        lr = self.rx.step(logmap(m["rx_bps"], *rg["net-bytes"]), dt)
+        lt = self.tx.step(logmap(m["tx_bps"], *rg["net-bytes"]), dt)
         self.duck = max(0.0, self.duck - dt)
         duck = 0.15 if self.duck > 0 else 1.0
 
@@ -366,7 +399,7 @@ class Net:
         out = np.zeros((2, n))
         for lvl, bp, band, p, attr in ((lr, self.bp_rx, (1100, 2900), 0.25, "g_rx"),
                                        (lt, self.bp_tx, (2600, 6200), 0.75, "g_tx")):
-            g = 0.0 if lvl < 0.02 else db(lerp(-44, -21, lvl)) * min(1.0, lvl / 0.08) * duck
+            g = 0.0 if lvl < 0.02 else db(lerp(-44, -21, lvl)) * min(1.0, lvl / 0.08) * duck * mix.g(attr[2:])
             g0 = getattr(self, attr)
             self.lv[attr[2:]] = 0.0
             if g > 0 or g0 > 0:
@@ -377,31 +410,38 @@ class Net:
 
         # packet ticks
         pps = m["rx_pps"] + m["tx_pps"]
-        dens = self.tick_rate = 40 * logmap(pps, 20, 5e4) ** 1.5
+        dens = self.tick_rate = 40 * logmap(pps, *rg["net-packets"]) ** 1.5
         rx_share = m["rx_pps"] / pps if pps > 0 else 0.5
         for _ in range(RNG.poisson(dens * dt)):
-            t = self.ticks[RNG.integers(len(self.ticks))] * db(-35) * RNG.uniform(0.5, 1)
-            self.shots["ticks"].add(pan(t, 0.25 if RNG.random() < rx_share else 0.75), int(RNG.integers(n)))
+            t = self.ticks[RNG.integers(len(self.ticks))] * db(-35) * RNG.uniform(0.5, 1) * mix.g("ticks")
+            p, off = 0.25 if RNG.random() < rx_share else 0.75, int(RNG.integers(n))
+            if mix.g("ticks") > 0:
+                self.shots["ticks"].add(pan(t, p), off)
 
         # new TCP connections
         self.n_conns += int(m["conns"])
         self.n_retrans += int(m["retrans"])
         for _ in range(min(int(m["conns"]), 4)):
-            self.shots["ping"].add(pan(self.ping * RNG.uniform(0.6, 1), RNG.uniform(0.35, 0.65)),
-                           int(RNG.integers(n)))
+            g, p, off = RNG.uniform(0.6, 1) * mix.g("ping"), RNG.uniform(0.35, 0.65), int(RNG.integers(n))
+            if g > 0:
+                self.shots["ping"].add(pan(self.ping * g, p), off)
 
         # retransmits
         self.glitch_cool = max(0.0, self.glitch_cool - dt)
         if m["retrans"] > 0 and self.glitch_cool == 0:
-            g = self._glitch(logmap(m["retrans"], 1, 300))
-            self.shots["glitch"].add(pan(g, RNG.uniform(0.4, 0.6)), int(RNG.integers(n)))
-            self.duck, self.glitch_cool = len(g) / sr, 0.45
+            g = self._glitch(logmap(m["retrans"], *rg["retrans"]))
+            p, off = RNG.uniform(0.4, 0.6), int(RNG.integers(n))
+            if mix.g("glitch") > 0:  # the hiss only drops back for a glitch you can hear
+                self.shots["glitch"].add(pan(g * mix.g("glitch"), p), off)
+                self.duck = len(g) / sr
+            self.glitch_cool = 0.45
             self.n_glitch += 1
 
         # link state
         if m.get("link_event"):
             self.link = (m["link_event"], m.get("link_iface"))
-            self.shots["sweep"].add(pan(self._sweep(m["link_event"] == "up"), 0.5), 0)
+            if mix.g("sweep") > 0:
+                self.shots["sweep"].add(pan(self._sweep(m["link_event"] == "up") * mix.g("sweep"), 0.5), 0)
 
         for k, s in self.shots.items():
             x = s.take(n)
@@ -414,14 +454,14 @@ class Net:
         rate = lambda b: f"{b / 1e6:6.1f} MB/s" if b >= 1e6 else f"{b / 1e3:6.1f} kB/s"
         pps = m.get("rx_pps", 0) + m.get("tx_pps", 0)
         sw = 620 * 3
-        return [("net", "net rx hiss  L", lv["rx"], [(1100, 2900, 1.0)], f"rx {rate(m.get('rx_bps', 0))}"),
-                ("net", "net tx hiss  R", lv["tx"], [(2600, 6200, 1.0)], f"tx {rate(m.get('tx_bps', 0))}"),
-                ("evt", "packet ticks", lv["ticks"], [(4600, 6600, 1.0)],
+        return [("rx", "net", "net rx hiss  L", lv["rx"], [(1100, 2900, 1.0)], f"rx {rate(m.get('rx_bps', 0))}"),
+                ("tx", "net", "net tx hiss  R", lv["tx"], [(2600, 6200, 1.0)], f"tx {rate(m.get('tx_bps', 0))}"),
+                ("ticks", "evt", "packet ticks", lv["ticks"], [(4600, 6600, 1.0)],
                  f"{pps:7.0f} pkt/s → {self.tick_rate:4.1f} ticks/s"),
-                ("evt", "new-conn ping", lv["ping"], [(1320, 1500, 1.0)], f"{self.n_conns} connections so far"),
-                ("evt", "retrans glitch", lv["glitch"], [(70, 4000, 1.0)],
+                ("ping", "evt", "new-conn ping", lv["ping"], [(1320, 1500, 1.0)], f"{self.n_conns} connections so far"),
+                ("glitch", "evt", "retrans glitch", lv["glitch"], [(70, 4000, 1.0)],
                  f"{self.n_retrans} retransmits, {self.n_glitch} bursts"),
-                ("evt", "link sweep", lv["sweep"], [(70, sw, 1.0)], f"last: {self.link[1]} {self.link[0]}" if self.link else "no link changes yet")]
+                ("sweep", "evt", "link sweep", lv["sweep"], [(70, sw, 1.0)], f"last: {self.link[1]} {self.link[0]}" if self.link else "no link changes yet")]
 
 
 # --------------------------------------------------------------------------- metric sources
@@ -641,25 +681,257 @@ class SimSource:
                     link_iface="sim0" if ev else None, iface="sim0")
 
 
+# --------------------------------------------------------------------------- config
+
+CHANNELS = ("water", "fan", "blade", "cores", "crackle", "rx", "tx", "ticks", "ping", "glitch", "sweep")
+GROUPS = {"cpu": ("water", "fan", "blade", "cores"), "net": ("rx", "tx"), "events": ("ticks", "ping", "glitch", "sweep")}
+RANGES = {"ctxt": (3e3, 5e5), "net-bytes": (2e3, 6e7), "net-packets": (20.0, 5e4), "retrans": (1.0, 300.0)}
+OUTS = ("auto", "alsa", "pacat", "aplay", "pw-cat", "stdout")
+CLI_ONLY = ("config", "no-config", "simulate", "render", "duration", "debug", "tui", "help", "h")
+RESTART_ONLY = ("iface", "net", "ctxt", "netlink", "tray", "rate", "block", "out", "device")
+
+
+def default_settings():
+    """Every setting, keyed as in the config file (SPEC §5)."""
+    return {"cpu-mode": "water", "iface": None, "net": True, "ctxt": True, "netlink": True, "tray": True,
+            "volume": 0.0, "rate": 48000, "block": 2048, "out": "auto", "device": "default", "tui-lag": None,
+            "mute": [], "solo": [], "gain": dict.fromkeys(CHANNELS, 0.0), "range": dict(RANGES)}
+
+
+def default_config_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or (os.environ.get("HOME") and os.path.join(os.environ["HOME"], ".config"))
+    return os.path.join(base, "ambient-cpu", "config.toml") if base else None
+
+
+def kind(v):
+    return {bool: "a boolean", int: "an integer", float: "a float", str: "a string", list: "an array",
+            dict: "a table"}.get(type(v), "a date or time")
+
+
+def cpu_mode(v):
+    if v in ("water", "fan"):
+        return v
+    if v in ("stream", "machine"):
+        raise ValueError(f"expected \"water\" or \"fan\", got \"{v}\" (the core tones now always play; "
+                         "\"stream\" became \"water\", \"machine\" became \"fan\")")
+    raise ValueError(f"expected \"water\" or \"fan\", got \"{v}\"")
+
+
+def check_channel(name, groups):
+    if name in CHANNELS or (groups and name in GROUPS):
+        return name
+    g = "; groups: cpu, net, events" if groups else ""
+    raise ValueError(f"unknown channel '{name}' (channels: {', '.join(CHANNELS)}{g})")
+
+
+def finite(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError(f"expected a number, got {kind(v)}")
+    if not math.isfinite(v):
+        raise ValueError("must be a finite number")
+    return float(v)
+
+
+def line_of(text, table, key=None):
+    """Line number of `key = ...` in [table] ('' = top level), or of the [table] header."""
+    cur = ""
+    for i, line in enumerate(text.splitlines(), 1):
+        t = line.strip()
+        if t.startswith("[") and not t.startswith("[["):
+            cur = t[1:].split("]")[0].strip()
+            if key is None and cur == table:
+                return i
+        elif key is not None and cur == table and t.split("=")[0].strip() == key:
+            return i
+    return "?"
+
+
+def apply_config(cfg, s, text=""):
+    """Validate a parsed TOML document into settings s; raises ValueError("LINE: where: what")
+    at the first problem, in file order."""
+    for key, v in cfg.items():
+        if isinstance(v, dict):
+            if key not in ("gain", "range"):
+                raise ValueError(f"{line_of(text, key)}: unknown table [{key}] (tables: [gain], [range])")
+            for k, x in v.items():
+                try:
+                    if key == "gain":
+                        if k not in CHANNELS:
+                            raise ValueError(f"not a channel '{k}' (channels: {', '.join(CHANNELS)})")
+                        s["gain"][k] = finite(x)
+                    else:
+                        if k not in RANGES:
+                            raise ValueError("unknown range (ranges: ctxt, net-bytes, net-packets, retrans)")
+                        if not isinstance(x, list):
+                            raise ValueError(f"expected [lo, hi], got {kind(x)}")
+                        if len(x) != 2:
+                            raise ValueError(f"expected [lo, hi], got {len(x)} values")
+                        lo, hi = finite(x[0]), finite(x[1])
+                        if not 0 < lo < hi:
+                            raise ValueError(f"need 0 < lo < hi, got [{lo:g}, {hi:g}]")
+                        s["range"][k] = (lo, hi)
+                except ValueError as e:
+                    raise ValueError(f"{line_of(text, key, k)}: [{key}] {k}: {e}") from None
+            continue
+        try:
+            if key == "cpu-mode":
+                if not isinstance(v, str):
+                    raise ValueError(f"expected a string, got {kind(v)}")
+                cpu_mode(v)
+            elif key in ("iface", "device", "out"):
+                if not isinstance(v, str):
+                    raise ValueError(f"expected a string, got {kind(v)}")
+                if key == "iface" and not v:
+                    raise ValueError("must not be empty")
+                if key == "out" and v not in OUTS:
+                    raise ValueError(f"expected one of {', '.join(OUTS)}, got \"{v}\"")
+            elif key in ("net", "ctxt", "netlink", "tray"):
+                if not isinstance(v, bool):
+                    raise ValueError(f"expected true or false, got {kind(v)}")
+            elif key == "volume":
+                v = finite(v)
+            elif key in ("rate", "block"):
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise ValueError(f"expected an integer, got {kind(v)}")
+            elif key == "tui-lag":
+                v = finite(v)
+                if v < 0:
+                    raise ValueError("must be >= 0")
+            elif key in ("mute", "solo"):
+                if not isinstance(v, list):
+                    raise ValueError(f"expected an array of channel names, got {kind(v)}")
+                for x in v:
+                    if not isinstance(x, str):
+                        raise ValueError(f"expected a string, got {kind(x)}")
+                    check_channel(x, True)
+            elif key in ("ctxt-lo", "ctxt-hi"):
+                raise ValueError("not a config key; use [range] ctxt = [lo, hi]")
+            elif key in ("no-net", "no-ctxt", "no-netlink", "no-tray"):
+                raise ValueError("not a config key; use net / ctxt / netlink / tray = false")
+            elif key in CLI_ONLY:
+                raise ValueError("command-line only, not a config key")
+            else:
+                raise ValueError("unknown key")
+        except ValueError as e:
+            raise ValueError(f"{line_of(text, '', key)}: {key}: {e}") from None
+        s[key] = v
+
+
+def apply_cli(args, s):
+    """Command-line options override the file."""
+    for key in ("cpu_mode", "iface", "volume", "rate", "block", "out", "tui_lag"):
+        if getattr(args, key) is not None:
+            s[key.replace("_", "-")] = getattr(args, key)
+    for key in ("net", "ctxt"):
+        if getattr(args, "no_" + key):
+            s[key] = False
+    for key in ("mute", "solo"):
+        if getattr(args, key) is not None:
+            s[key] = getattr(args, key)
+    for ch, val in args.gain or []:
+        s["gain"][ch] = val
+    lo, hi = s["range"]["ctxt"]
+    s["range"]["ctxt"] = (args.ctxt_lo if args.ctxt_lo is not None else lo, args.ctxt_hi if args.ctxt_hi is not None else hi)
+
+
+def validate(s):
+    if s["rate"] < 8000:
+        raise ValueError("rate must be >= 8000")
+    if s["block"] <= 0:
+        raise ValueError("block must be > 0")
+    for name, (lo, hi) in s["range"].items():
+        if not (0 < lo < hi and math.isfinite(hi)):
+            raise ValueError(f"range {name}: need 0 < lo < hi, got [{lo:g}, {hi:g}]")
+
+
+def load_settings(path, required, args):
+    """Defaults, then the config file, then the command line. Returns (settings, file read);
+    raises ValueError with the first problem."""
+    s, read = default_settings(), False
+    if path:
+        try:
+            with open(path, "rb") as f:
+                text = f.read().decode()
+            cfg = tomllib.loads(text)
+            read = True
+        except FileNotFoundError:
+            if required:
+                raise ValueError(f"{path}: no such file") from None
+        except OSError as e:
+            raise ValueError(f"{path}: {e.strerror}") from None
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+            raise ValueError(f"{path}: {e}") from None
+        if read:
+            try:
+                apply_config(cfg, s, text)
+            except ValueError as e:
+                raise ValueError(f"{path}:{e}") from None
+    apply_cli(args, s)
+    try:
+        validate(s)
+    except ValueError as e:
+        raise ValueError(f"{path} (with the command line): {e}" if read else str(e)) from None
+    return s, read
+
+
+def mix_summary(s):
+    parts = []
+    if s["volume"] != 0:
+        parts.append(f"volume {s['volume']:+g} dB")
+    if s["solo"]:
+        parts.append("solo " + ",".join(s["solo"]))
+    if s["mute"]:
+        parts.append("mute " + ",".join(s["mute"]))
+    gains = [f"{c} {g:+g} dB" for c, g in s["gain"].items() if g != 0]
+    if gains:
+        parts.append("gain " + ", ".join(gains))
+    return "; ".join(parts) or None
+
+
+class Mix:
+    """What a reload can change while running: per-channel linear gains (0 = muted), cpu-mode,
+    ranges, volume."""
+
+    def __init__(self, s):
+        expand = lambda names: {c for n in names for c in GROUPS.get(n, (n,))}
+        muted, solo = expand(s["mute"]), expand(s["solo"])
+        self.gain = {c: 0.0 if c in muted or (solo and c not in solo) else db(s["gain"][c]) for c in CHANNELS}
+        self.ranges = dict(s["range"])
+        self.volume_db = s["volume"]
+        self.bed = s["cpu-mode"]
+
+    def g(self, c):
+        """Linear gain of a channel; 0 for the bed that cpu-mode didn't pick."""
+        if c in ("water", "fan") and c != self.bed:
+            return 0.0
+        return self.gain[c]
+
+
 # --------------------------------------------------------------------------- engine + output
 
 class Engine:
-    def __init__(self, sr, args, ncores):
+    def __init__(self, sr, s, ncores):
         self.sr = sr
-        self.cpu = (MachineCpu(sr, ncores) if args.cpu_mode == "machine" else StreamCpu(sr))
-        self.crackle = None if args.no_ctxt else Crackle(sr, args.ctxt_lo, args.ctxt_hi)
-        self.net = None if args.no_net else Net(sr)
+        self.cpu = Cpu(sr, ncores)
+        self.crackle = Crackle(sr) if s["ctxt"] else None
+        self.net = Net(sr) if s["net"] else None
         self.load = Smooth(0.8, 1.6)
         self.cores = None
-        self.master = db(args.volume)
+        self.mix = Mix(s)
+        self.master = self.master_to = db(self.mix.volume_db)
         self.out_rms = self.out_peak = 0.0
 
+    def set_mix(self, mix):
+        """New channel gains, cpu-mode, ranges and volume (config reload); gains ramp over the next block."""
+        self.mix, self.master_to = mix, db(mix.volume_db)
+
     def channels(self):
-        rows = self.cpu.channels()
+        """TUI rows: (group, label, rms, bands, info, muted)."""
+        rows = self.cpu.channels(self.mix.bed)
         for layer in (self.crackle, self.net):
             if layer:
                 rows += layer.channels()
-        return rows
+        return [(group, label, level, bands, info, self.mix.g(ch) == 0) for ch, group, label, level, bands, info in rows]
 
     def render(self, n, m):
         dt = n / self.sr
@@ -668,12 +940,13 @@ class Engine:
             if self.cores is None or len(self.cores) != len(m["cores"]):
                 self.cores = np.zeros(len(m["cores"]))
             self.cores += (m["cores"] - self.cores) * (1 - math.exp(-dt / 0.6))
-        out = self.cpu.render(n, load, self.cores)
+        out = self.cpu.render(n, load, self.cores, self.mix)
         if self.crackle:
-            out += self.crackle.render(n, m["ctxt"])
+            out += self.crackle.render(n, m["ctxt"], self.mix)
         if self.net:
-            out += self.net.render(n, m)
-        out = np.tanh(out * self.master)  # soft limiter
+            out += self.net.render(n, m, self.mix)
+        out = np.tanh(out * ramp(self.master, self.master_to, n))  # soft limiter
+        self.master = self.master_to
         self.out_rms, self.out_peak = rms(out), float(np.max(np.abs(out)))
         return (out.T * 32767).astype("<i2").tobytes()
 
@@ -755,16 +1028,17 @@ class Tui:
             axis[c:c + len(lab)] = lab
         lines.append(f"{'channel':<16} {'dB':>4} {'level':<{self.BAR}} │{''.join(axis)[:self.NCOL]}│ "
                      f"driven by")
-        for group, label, level, bands, info in rows:
+        for group, label, level, bands, info, muted in rows:
             d = 20 * math.log10(max(level, 1e-9))
             d = self.disp[label] = max(d, self.disp.get(label, -120.0) - self.FALL * dt)
             x = (d - self.DB_LO) / (self.DB_HI - self.DB_LO)
-            color = self.COLOR[group]
-            num = f"{d:4.0f}" if d > self.DB_LO else "   ·"
+            color = 240 if muted else self.COLOR[group]  # muted: grey row, tail still fades
+            num = f"{d:4.0f}" if d > self.DB_LO else (" off" if muted else "   ·")
             room = max(0, cols - (16 + 1 + 4 + 1 + self.BAR + 2 + self.NCOL + 2))
+            info = f"\x1b[38;5;240m{('muted · ' + info)[:room]}\x1b[0m" if muted else info[:room]
             lines.append(f"\x1b[38;5;{color}m{label:<16}\x1b[0m {num} "
                          f"\x1b[38;5;{color}m{self.bar(x, self.BAR)}\x1b[0m │"
-                         f"{self.strip(bands, x, color)}│ {info[:room]}")
+                         f"{self.strip(bands, x, color)}│ {info}")
         lines.append("")
         lines.append("\x1b[38;5;244mlevel = block RMS in dBFS (−60…−12) · strip = where each channel sits "
                      "in the spectrum, 20 Hz–20 kHz log · Ctrl-C quits\x1b[0m")
@@ -794,18 +1068,59 @@ def open_player(sr, kind):
     sys.exit("ambient-cpu: no player found (need pacat, aplay or pw-cat), or use --render")
 
 
+def channel_list(v):
+    names = [x.strip() for x in v.split(",") if x.strip()]
+    try:
+        return [check_channel(x, True) for x in names]
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def cpu_mode_arg(v):
+    try:
+        return cpu_mode(v)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def gain_arg(v):
+    ch, eq, val = v.partition("=")
+    if not eq:
+        raise argparse.ArgumentTypeError(f"expected CHANNEL=DB, got '{v}'")
+    try:
+        if ch.strip() not in CHANNELS:
+            raise ValueError(f"unknown channel '{ch.strip()}' (channels: {', '.join(CHANNELS)})")
+        g = float(val)
+        if not math.isfinite(g):
+            raise ValueError(f"invalid dB value '{val.strip()}'")
+    except ValueError as e:
+        msg = str(e) if "channel" in str(e) else f"invalid dB value '{val.strip()}'"
+        raise argparse.ArgumentTypeError(msg) from None
+    return ch.strip(), g
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--cpu-mode", choices=["machine", "stream"], default="machine")
+    # Settings default to None here: a value given on the command line overrides the config file.
+    ap.add_argument("--config", metavar="FILE",
+                    help="config file (default: ~/.config/ambient-cpu/config.toml, if present); SIGHUP reloads it")
+    ap.add_argument("--no-config", action="store_true", help="ignore the config file")
+    ap.add_argument("--cpu-mode", type=cpu_mode_arg, metavar="water|fan",
+                    help="noise under the CPU blade and core tones: water (default) or fan")
     ap.add_argument("--iface", help="network interface (default: the default-route one, re-checked every 5 s)")
     ap.add_argument("--no-net", action="store_true")
     ap.add_argument("--no-ctxt", action="store_true")
-    ap.add_argument("--ctxt-lo", type=float, default=3e3, help="ctxt/s that maps to the sparsest crackle")
-    ap.add_argument("--ctxt-hi", type=float, default=5e5, help="ctxt/s that maps to the densest crackle")
-    ap.add_argument("--volume", type=float, default=0.0, help="master gain in dB")
-    ap.add_argument("--rate", type=int, default=48000)
-    ap.add_argument("--block", type=int, default=2048, help="samples per control step (~43 ms at 48k)")
-    ap.add_argument("--out", choices=["auto", "pacat", "aplay", "pw-cat", "stdout"], default="auto")
+    ap.add_argument("--mute", type=channel_list, metavar="LIST",
+                    help="silence these channels (comma-separated): " + " ".join(CHANNELS) + ", or cpu, net, events")
+    ap.add_argument("--solo", type=channel_list, metavar="LIST", help="play only these channels (same names)")
+    ap.add_argument("--gain", type=gain_arg, action="append", metavar="CH=DB",
+                    help="level offset in dB for one channel (repeatable)")
+    ap.add_argument("--ctxt-lo", type=float, help="ctxt/s that maps to the sparsest crackle (3000)")
+    ap.add_argument("--ctxt-hi", type=float, help="ctxt/s that maps to the densest crackle (500000)")
+    ap.add_argument("--volume", type=float, help="master gain in dB (0)")
+    ap.add_argument("--rate", type=int, help="sample rate (48000)")
+    ap.add_argument("--block", type=int, help="samples per control step (2048, ~43 ms at 48k)")
+    ap.add_argument("--out", choices=["auto", "pacat", "aplay", "pw-cat", "stdout"])
     ap.add_argument("--simulate", action="store_true", help="use the scripted demo scenario instead of /proc")
     ap.add_argument("--render", metavar="WAV", help="render to a WAV file instead of playing")
     ap.add_argument("--duration", type=float, default=60.0, help="seconds, for --render")
@@ -815,21 +1130,65 @@ def main():
                     help="extra output latency to sync the meters to the speakers "
                          "(default: 60 for a player, 0 for --out stdout)")
     args = ap.parse_args()
+    if args.volume is not None and not math.isfinite(args.volume):
+        ap.error("--volume must be a finite number")
+    if args.config and args.no_config:
+        ap.error("--config and --no-config exclude each other")
     if args.tui and args.render:
         ap.error("--tui needs realtime output; it cannot be used with --render")
     if args.tui and not sys.stderr.isatty():
         ap.error("--tui draws on stderr, which is not a terminal")
 
-    sr, n = args.rate, args.block
+    conf_path = None if args.no_config else (args.config or default_config_path())
+    try:
+        cfg, read = load_settings(conf_path, args.config is not None, args)
+    except ValueError as e:
+        print(f"ambient-cpu: error: {e}", file=sys.stderr)
+        sys.exit(2)
+    if read:
+        print(f"ambient-cpu: config {conf_path}", file=sys.stderr)
+    mix = f"; mix: {mix_summary(cfg)}" if mix_summary(cfg) else ""
+    print(f"ambient-cpu: cpu-mode {cfg['cpu-mode']}{mix}", file=sys.stderr)
+    if cfg["out"] == "alsa":  # a config file shared with the Rust version
+        print("ambient-cpu: out = \"alsa\" is Rust only; using auto", file=sys.stderr)
+        cfg["out"] = "auto"
+
+    reload_req = []
+    signal.signal(signal.SIGHUP, lambda *_: reload_req.append(1))
+
+    def tui_lag():
+        return (cfg["tui-lag"] if cfg["tui-lag"] is not None else (0 if cfg["out"] == "stdout" else 60)) / 1000
+
+    def reload():
+        """SIGHUP: mix, volume and tui-lag apply now; a bad file keeps the running settings."""
+        reload_req.clear()
+        try:
+            new, read = load_settings(conf_path, args.config is not None, args)
+        except ValueError as e:
+            print(f"ambient-cpu: config not reloaded: {e}", file=sys.stderr)
+            return
+        if new["out"] == "alsa":
+            new["out"] = "auto"
+        later = [k for k in RESTART_ONLY if new[k] != cfg[k]]
+        for k in ("cpu-mode", "volume", "tui-lag", "mute", "solo", "gain", "range"):
+            cfg[k] = new[k]
+        eng.set_mix(Mix(cfg))
+        what = conf_path if read else "no config file, defaults"
+        print(f"ambient-cpu: reloaded config ({what}): cpu-mode {cfg['cpu-mode']}; "
+              f"{mix_summary(cfg) or 'all channels on'}", file=sys.stderr)
+        if later:
+            print(f"ambient-cpu: changed {', '.join(later)} (apply after a restart)", file=sys.stderr)
+
+    sr, n = cfg["rate"], cfg["block"]
     if args.simulate:
         src = SimSource(sr)
         ncores = src.n
     else:
-        src = LiveSource(args.iface, not args.no_net)
+        src = LiveSource(cfg["iface"], cfg["net"])
         ncores = len(read_stat()[1])
-        if not args.no_net:
+        if cfg["net"]:
             print(f"ambient-cpu: network interface = {src.iface}", file=sys.stderr)
-    eng = Engine(sr, args, ncores)
+    eng = Engine(sr, cfg, ncores)
     poll = (lambda: src.poll(n / sr)) if args.simulate else src.poll
 
     if args.render:
@@ -839,18 +1198,21 @@ def main():
                 w.writeframes(eng.render(n, poll()))
         return
 
-    sink = sys.stdout.buffer if args.out == "stdout" else None
-    player = None if sink else open_player(sr, args.out)
+    sink = sys.stdout.buffer if cfg["out"] == "stdout" else None
+    player = None if sink else open_player(sr, cfg["out"])
     sink = sink or player.stdin
-    lag = (args.tui_lag if args.tui_lag is not None else (0 if args.out == "stdout" else 60)) / 1000
+    lag = tui_lag()
     tui = None
     if args.tui:
         src_name = "simulation" if args.simulate else f"iface {getattr(src, 'iface', None)}"
-        tui = Tui(sys.stderr, f"cpu-mode {args.cpu_mode} · {src_name} · {sr} Hz, block {n}")
+        tui = Tui(sys.stderr, f"{src_name} · {sr} Hz, block {n}")
     last_dbg, last_cpu, self_pct = time.monotonic(), time.process_time(), 0.0
     t0, written = time.monotonic(), 0
     try:
         while True:
+            if reload_req:
+                reload()
+                lag = tui_lag()
             m = poll()
             data = eng.render(n, m)
             if tui:  # this block starts sounding once everything written before it has played

@@ -5,8 +5,8 @@ soundscape instead of watching graphs. Most of the time you stop noticing it; yo
 changes.
 
 Status: the Rust implementation (`Cargo.toml`, `src/`) is the main one; see §7. The Python
-prototype (`prototype/ambient-cpu.py`) is kept at parity in sound (same mappings, constants, CLI
-and TUI) for A/B comparison; ALSA output, netlink, the tray and the systemd unit are Rust only.
+prototype (`prototype/ambient-cpu.py`) is kept at parity in sound (same mappings, constants, CLI,
+config file and TUI) for A/B comparison; ALSA output, netlink, the tray and the systemd unit are Rust only.
 
 ---
 
@@ -32,10 +32,11 @@ and TUI) for A/B comparison; ALSA output, netlink, the tray and the systemd unit
    Discrete *events* (new connection, retransmit, link change) map to short one-shot sounds.
    This follows the approach of Peep (Gilfix & Couch, LISA 2000).
 2. **Technical, not natural, character.** The sound should feel like being inside the machine.
-   The "stream" CPU mode is the exception, kept as an alternative option.
+   The CPU's water bed (`cpu-mode = "water"`, the default) is the exception: a natural noise
+   under the technical core tones, chosen over the fan because it is easier to listen to for hours.
 3. **Separate frequency bands per layer** so layers don't mask each other:
    - CPU: low to mid range.
-   - Context-switch crackle: mid range, sparse.
+   - Context-switch crackle: low-mid range (pitched knocks, below the network hiss), sparse.
    - Network: upper-mid to high range.
 4. **Log scales** for unbounded quantities (bytes/s, packets/s, context switches/s). This matches
    loudness perception and spans many orders of magnitude.
@@ -78,26 +79,38 @@ backwards (reset, or interface re-created) produces a delta of 0.
 ## 4. Sound mappings
 
 Notation: `L` = smoothed CPU load, 0–1. `explerp(a, b, t)` = exponential interpolation.
-Levels are in dBFS before the master gain.
+Levels are in dBFS before the master gain and before each channel's config gain (§5,
+"Configuration"), which defaults to 0 dB. The `logmap` ranges below are the defaults of the
+`[range]` config table.
 
-### 4.1 CPU — mode `stream`
+### 4.1 CPU — noise bed (`cpu-mode`)
 
-A trickling stream at idle that turns into a roaring waterfall at full load.
+The CPU layer is a noise bed for total load with the blade tone and per-core voices (§4.2) on
+top. `cpu-mode` picks the bed; the other one is silent and skips its noise and filters. Both are
+kept low (below the crackle and the network hiss, §2) and level-matched, so switching (also
+live, on reload) changes the character, not the loudness.
 
-- Source: independent white noise per channel (wide stereo image) mixed with brown noise
-  (leaky integrator, pole 0.995). White weight goes from 0.6 to 0.25 and brown weight from 0.2 to 1.0 as `L` rises.
-- High-pass (2nd-order Butterworth) cutoff: `explerp(650 Hz → 28 Hz, L)`, so the band opens downward.
-- Low-pass (1st-order) cutoff: `explerp(1.9 kHz → 4.2 kHz, L)`.
-- RMS-normalized, then gain `lerp(−40 → −15 dB, L)`.
-- "Flow": a random, slowly smoothed swell (±20%, τ = 0.3 s) so the sound doesn't hiss statically.
-- Measured result: at idle ~97% of the energy is above 600 Hz; at full load ~90% is below 600 Hz.
+- **Water** (`water`, default): a trickle at idle that deepens into a rushing torrent at full load.
+  - Source: independent white noise per channel (wide stereo image) mixed with brown noise
+    (leaky integrator, pole 0.995). White weight goes from 0.35 to 0.15 and brown weight from
+    0.6 to 1.0 as `L` rises, so it is mostly brown throughout.
+  - High-pass (2nd-order Butterworth) cutoff: `explerp(420 Hz → 30 Hz, L)`, so the band opens downward.
+  - Low-pass (1st-order) cutoff: `explerp(1.1 kHz → 2 kHz, L)`.
+  - RMS-normalized, then gain `lerp(−42 → −18 dB, L)`.
+  - "Flow": a random, slowly smoothed swell (±25%, τ = 0.3 s) so it flows instead of hissing
+    statically.
+  - Measured (`--simulate`, solo): at idle ~50% of the energy is above 600 Hz (25% above
+    1.1 kHz); at full load ~94% is below 600 Hz, 98% below 1.1 kHz.
+- **Fan** (`fan`): mostly-correlated stereo noise (sounds like a single source) through a
+  2nd-order low-pass at `explerp(140 Hz → 1.3 kHz, L)`. Gain `lerp(−45 → −21 dB, L)`.
+  Measured: at full load 25% of the energy is above 1.1 kHz (where the hiss sits).
+- History: the fan used to be 3 dB louder with its low-pass up to 2.6 kHz (57% above 1.1 kHz at
+  full load) and covered the other channels; the water was the separate `stream` mode, without
+  the core tones, at `lerp(−40 → −15 dB)` and up to 4.2 kHz. Old `cpu-mode` values
+  `machine` / `stream` are rejected with a hint.
 
-### 4.2 CPU — mode `machine` (default)
+### 4.2 CPU — blade tone and per-core voices
 
-A machine room.
-
-- **Fan:** mostly-correlated stereo noise (sounds like a single source) through a 2nd-order
-  low-pass at `explerp(200 Hz → 2.6 kHz, L)`. Gain `lerp(−42 → −18 dB, L)`.
 - **Blade tone:** a sine plus harmonics 2 and 3 (weights 1, 0.35, 0.12). Frequency
   `lerp(36 → 125 Hz, L)`, gain `lerp(−50 → −30 dB, L)`.
 - **Per-core voices:** core *i* plays at `55 Hz × H[i mod 12]`, where
@@ -111,33 +124,43 @@ A machine room.
 
 ### 4.3 Context-switch crackle (both modes)
 
-- `x = logmap(ctxt/s, ctxt_lo, ctxt_hi)`, defaults 3e3 and 5e5. **Tune per machine.**
+- `x = logmap(ctxt/s, ctxt_lo, ctxt_hi)`, defaults 3e3 and 5e5 (`[range] ctxt`, or `--ctxt-lo` /
+  `--ctxt-hi`). **Tune per machine.**
 - Ticks are Poisson-distributed with density `0.3 × 200^x` per second (0.3 to 60/s).
-- Tick sound: one of 10 precomputed 7 ms noise clicks, band-passed 700 Hz–4.2 kHz with a 1.1 ms
-  decay. Level −29 dB × random 0.4–1, random pan 0.15–0.85.
+- Tick sound: one of 10 precomputed 40 ms wood-block knocks, each a damped sine at a random
+  `f` in 480–880 Hz (log-uniform; 9 ms decay) plus an inharmonic partial at 2.76·f (weight
+  0.18, 3.6 ms decay), 0.5 ms attack, peak-normalized. Level −35 dB × random 0.4–1, random
+  pan 0.15–0.85.
+- Why pitched and low: the earlier band-passed noise clicks (700 Hz–4.2 kHz) shared both band and
+  texture with the rx/tx data hiss and vanished under it. Now ~98% of the crackle's energy is
+  below 1.1 kHz, under the hiss bands, and its spectral overlap with the rx hiss fell from 0.88 to
+  0.21 (tx: 0.81 to 0.05; cosine of the average magnitude spectra, `--simulate` scenario). Its
+  energy is ~4 dB above the old clicks'.
 
 ### 4.4 Network (main interface)
 
 | Signal | Mapping | Sound |
 |---|---|---|
-| rx bytes/s | `logmap(2e3, 6e7)`, smoothing attack 30 ms / release 350 ms | Data hiss: sample-and-hold (factor 10 → 3 as level rises), quantized, gated in 160-sample chunks (on-probability 0.2 → 0.97), band-pass 1.1–2.9 kHz, pan 0.25 (left). Gain `lerp(−44 → −21 dB)`; silent below level 0.02, fades in up to 0.08 |
+| rx bytes/s | `logmap(2e3, 6e7)` (`[range] net-bytes`), smoothing attack 30 ms / release 350 ms | Data hiss: sample-and-hold (factor 10 → 3 as level rises), quantized, gated in 160-sample chunks (on-probability 0.2 → 0.97), band-pass 1.1–2.9 kHz, pan 0.25 (left). Gain `lerp(−44 → −21 dB)`; silent below level 0.02, fades in up to 0.08 |
 | tx bytes/s | same | Same, with band-pass 2.6–6.2 kHz and pan 0.75 (right) |
-| packets/s (rx + tx) | `logmap(20, 5e4)^1.5 × 40` ticks/s | 4 ms sine blips at 4.6–6.6 kHz, −35 dB, panned by rx/tx share |
+| packets/s (rx + tx) | `logmap(20, 5e4)^1.5 × 40` ticks/s (`[range] net-packets`) | 4 ms sine blips at 4.6–6.6 kHz, −35 dB, panned by rx/tx share |
 | New TCP connections | Per new connection, max 4 per block | Sonar ping: glide 1500 → 1320 Hz, 260 ms, 40 ms decay, echo at 95 ms (×0.3), −30 dB |
-| TCP retransmits | Any delta > 0; cooldown 0.45 s; intensity `logmap(Δ, 1, 300)` | Glitch: 3–6 stutters of square-wave buzz (70–140 Hz) × crushed noise, 18–35 ms each with gaps between; level −31 + 7·intensity dB. The data hiss is ducked to 15% for the glitch's duration |
+| TCP retransmits | Any delta > 0; cooldown 0.45 s; intensity `logmap(Δ, 1, 300)` (`[range] retrans`) | Glitch: 3–6 stutters of square-wave buzz (70–140 Hz) × crushed noise, 18–35 ms each with gaps between; level −31 + 7·intensity dB. The data hiss is ducked to 15% for the glitch's duration (not when the glitch channel is muted) |
 | Link up / down | link state transition on any interface (not only the main one, §3) | 0.55 s harmonic sweep: 90 → 620 Hz swelling up on link up, 620 → 70 Hz decaying on link down, −24 dB |
 
 ### 4.5 Master
 
-Sum of layers × `--volume` (dB), then `tanh` soft limiter, then s16le stereo.
-Measured levels in the demo scenario: about −32 dBFS RMS at idle and −18 dBFS at full load in
-`machine` mode; about −33 and −16 dBFS in `stream` mode.
+Sum of layers × `--volume` (dB, ramped over one block when a reload changes it), then `tanh`
+soft limiter, then s16le stereo.
+Measured levels in the demo scenario (seconds 2–8 idle, 25–35 full load): about −32 dBFS RMS at
+idle and −21.5 dBFS at full load with the water bed; about −33 and −22 dBFS with the fan.
+(Before the bed rework, the same windows gave −32 / −20 for the old `machine` mode.)
 
 ## 5. Architecture
 
 ```
 LiveSource / SimSource ──poll()──► metrics dict ──► Engine.render(n, m)
-                                                    ├─ StreamCpu | MachineCpu
+                                                    ├─ Cpu (Water | Fan bed, blade, cores)
                                                     ├─ Crackle
                                                     └─ Net
                                                     → tanh → s16le bytes → ALSA / player stdin / WAV
@@ -159,7 +182,8 @@ LiveSource / SimSource ──poll()──► metrics dict ──► Engine.rende
   link_event ('up'|'down'|None), link_iface (interface of the link event, or None), iface`. Event fields are deltas since the previous poll.
 - **Tray and pause** (Rust): a StatusNotifierItem tray icon (D-Bus, via `ksni`) shows the
   radiation trefoil ☢ (U+2622), drawn from geometry so it needs no font: black on yellow while
-  playing, grey while paused. The menu has Pause/Resume and Exit, and left-click opens it too.
+  playing, grey while paused. The menu has Pause/Resume, Reload config (same as `SIGHUP`, see
+  "Configuration") and Exit, and left-click opens it too.
   `SIGUSR1` also toggles pause. Pause fades the output out over one block, plays that out and
   closes the stream (ALSA drained, player stdin closed), so the sound card can suspend. Metric
   polling stops; the process idles at ~2 wakeups/s and no measurable CPU. Resume re-baselines
@@ -170,12 +194,13 @@ LiveSource / SimSource ──poll()──► metrics dict ──► Engine.rende
   (`assume_sni_available`). `--no-tray` disables it; building with
   `--no-default-features` leaves it out entirely.
 - **TUI** (`--tui`): live per-channel meters drawn on stderr (ANSI, alternate screen, no
-  extra dependency). One row per audible channel: stream CPU, or fan / blade tone / core voices
-  in machine mode; ctxt crackle; rx hiss, tx hiss, packet ticks, connection ping, retransmit
+  extra dependency). One row per audible channel: the CPU bed (water or fan, whichever
+  `cpu-mode` picked), blade tone, core voices; ctxt crackle; rx hiss, tx hiss, packet ticks, connection ping, retransmit
   glitch, link sweep. Each row shows the channel's measured block RMS (dBFS, scale −60…−12,
   30 dB/s release so short events stay visible), a strip marking where the channel sits in the
   spectrum (log 20 Hz–20 kHz, shaded by level, dotted where it is silent), and the metric
-  driving it. Levels are measured on the rendered audio, not derived from metrics, and each
+  driving it. A muted channel's row is grey, with `off` and "muted" (its meter still falls
+  through an event tail that was already playing). Levels are measured on the rendered audio, not derived from metrics, and each
   network event kind has its own `OneShots` buffer for this. Sync: every block's snapshot is
   queued with the time it reaches the speaker (`t0 + samples_written / sr + lag`), and the
   newest due snapshot is drawn. `lag` defaults to 60 ms for ALSA or a player and 0 for `--out stdout`.
@@ -189,10 +214,68 @@ LiveSource / SimSource ──poll()──► metrics dict ──► Engine.rende
   download → full load with retransmits → single pinned core and upload → connection storm →
   link down and up). Use it for tuning without loading the machine, and for regression renders.
 
+### Configuration
+
+Settings come from the defaults, then the config file, then the command line: an option given on
+the command line always wins, also after a reload. The file is
+`$XDG_CONFIG_HOME/ambient-cpu/config.toml` (else `~/.config/ambient-cpu/config.toml`), read if
+present; `--config FILE` names another one, which must exist, and `--no-config` skips it.
+`config.example.toml` lists every key. Both implementations read the same file; the Rust-only
+keys (`netlink`, `tray`, `device`, `out = "alsa"`) are accepted and ignored by the prototype
+(`alsa` falls back to `auto`).
+
+| Key | Type | CLI | Applies |
+|---|---|---|---|
+| `cpu-mode` | `"water"` \| `"fan"` (the CPU noise bed, §4.1) | `--cpu-mode` | at once |
+| `iface` | string | `--iface` | restart |
+| `net`, `ctxt` | bool | `--no-net`, `--no-ctxt` | restart |
+| `netlink`, `tray` | bool (Rust only) | `--no-netlink`, `--no-tray` | restart |
+| `rate`, `block` | integer (≥ 8000, > 0) | `--rate`, `--block` | restart |
+| `out` | `"auto"`, `"alsa"`, `"pacat"`, `"aplay"`, `"pw-cat"`, `"stdout"` | `--out` | restart |
+| `device` | string (Rust only) | `--device` | restart |
+| `volume` | number, dB | `--volume` | at once |
+| `tui-lag` | number ≥ 0, ms | `--tui-lag` | at once |
+| `mute`, `solo` | array of channel or group names | `--mute`, `--solo` (comma-separated; `''` clears) | at once |
+| `[gain]` *channel* | number, dB offset | `--gain CH=DB` (repeatable) | at once |
+| `[range]` `ctxt`, `net-bytes`, `net-packets`, `retrans` | `[lo, hi]`, 0 < lo < hi | `--ctxt-lo`, `--ctxt-hi` | at once |
+
+- **Channels** (one per TUI row): `water`, `fan`, `blade`, `cores`, `crackle`, `rx`, `tx`,
+  `ticks`, `ping`, `glitch`, `sweep`. `mute` and `solo` also take the groups `cpu` (water, fan,
+  blade, cores), `net` (rx, tx) and `events` (ticks, ping, glitch, sweep). With `solo`
+  non-empty only the channels listed play; `mute` applies on top. The bed `cpu-mode` didn't
+  pick, and channels of a layer that is off, are valid names and stay silent (`--solo fan` with
+  the water bed plays nothing: add `--cpu-mode fan`).
+- **Gains:** each channel's linear gain, `10^(dB/20)` or 0 when muted, multiplies its target
+  gain inside the layer: continuous channels (water, fan, blade, cores, rx, tx) ramp to it over
+  one block like any gain change, so a mute or reload is click-free. Event channels scale each new
+  one-shot; a muted event channel schedules none, and one already playing finishes. A muted glitch
+  doesn't duck the hiss. Muted layers are still computed (state stays continuous, CPU cost
+  unchanged), except a silent CPU bed, which skips its noise and filters (that is what makes
+  `cpu-mode` live); `--no-net` / `--no-ctxt` remove a layer entirely.
+- **Reload:** `SIGHUP` (`systemctl --user reload ambient-cpu`) or Reload config in the tray menu
+  re-reads the file, re-applies the command line and validates the result. `cpu-mode`, mute,
+  solo, gains, ranges, volume and `tui-lag` take effect from the next block (also while paused); changed
+  restart-only keys are named in a log line and keep their running values. A reload that fails
+  logs the error and changes nothing.
+- **Validation:** unknown tables and keys, wrong types, unknown channel names, non-finite numbers,
+  empty `iface`, ranges without 0 < lo < hi, `rate` < 8000 and `block` = 0 are errors. The first
+  one is reported as `FILE:LINE: key: message`, and at startup ambient-cpu exits with status 2.
+  Command-line-only options (`simulate`, `render`, ...) and the `no-*` / `ctxt-lo` spellings are
+  rejected with a hint to the config-file form.
+- **Format** (Rust parses it by hand, without crates): a TOML subset. Top-level `key = value`
+  lines, `[gain]` and `[range]` tables, bare keys, `#` comments, basic and literal single-line
+  strings, integers, floats (`6e7`, `1_000`), booleans and arrays (which may span lines). Inline
+  tables, dotted and quoted keys, multi-line strings, dates and arrays of tables are errors. The
+  prototype uses Python's `tomllib` (full TOML) with the same schema checks and messages.
+- At startup, the file in use, the `cpu-mode` and any non-default mix (`volume -3 dB; solo fan;
+  gain tx -6 dB`) are logged.
+
 ### CLI
 
 ```
---cpu-mode machine|stream   --iface IF   --no-net   --no-ctxt
+--config FILE  --no-config
+--cpu-mode water|fan        --iface IF   --no-net   --no-ctxt
+--mute LIST  --solo LIST    --gain CH=DB
 --ctxt-lo N  --ctxt-hi N    --volume dB  --rate Hz  --block N
 --out auto|alsa|pacat|aplay|pw-cat|stdout   --device NAME     (alsa and --device: Rust only)
 --simulate  --render WAV  --duration S  --debug
@@ -219,10 +302,15 @@ figures, and why the number of syscalls per block matters more than their indivi
 breakdown): ~1.4% of a core, of which the main thread ~1.15% and PipeWire's ALSA plugin thread
 ~0.2%. Per block: metric reads ~125 µs (`/proc/net/snmp` ~55, netlink interface counters ~33,
 `/proc/stat` ~30 amortised, links ~2), render ~260 µs, ALSA write ~65 µs. Before netlink and the
-single-`pread` reads (§7) it was ~1.5%, with metric reads ~215 µs. Stream mode is ~0.1 points lower.
+single-`pread` reads (§7) it was ~1.5%, with metric reads ~215 µs. Measured with the old
+`machine` mode, which is today's fan bed; the water bed does about as much work per sample (two
+noise samples, a 2nd- and a 1st-order filter per channel, vs. two 2nd-order filters), and the
+silent bed is skipped, so the numbers should carry over. Not re-measured.
 
 **Side-by-side** on one machine (Ryzen 5 4500U laptop, `schedutil`, in a devcontainer; `--out
-stdout`, 20–40 s after warm-up), % of one core, measured before ALSA output and netlink:
+stdout`, 20–40 s after warm-up), % of one core, measured before ALSA output and netlink, and
+with the old CPU modes (§4.1): `stream` was the water bed alone, `machine` the fan bed with the
+core tones, which is what both `cpu-mode`s now cost:
 
 | | Python | Rust |
 |---|---|---|
@@ -269,8 +357,10 @@ designs against `scipy.signal.butter` and the approximations below.
   this duty cycle is the number of syscalls per cold wakeup, which is why link events are collected
   every 4th block rather than every block. Procfs files are read with one `pread` (a short read
   means EOF) instead of two, which helps both paths.
+- Config file and reload (§5, "Configuration") in `src/config.rs`: settings struct, schema checks
+  and a ~250-line TOML-subset parser with unit tests, so the build stays dependency-free.
 - `systemd/ambient-cpu.service`: a user unit tied to `graphical-session.target`
-  (`Restart=on-failure` after 5 s), installed by `make install` into `~/.local/bin` and
+  (`Restart=on-failure` after 5 s, `ExecReload` sends `SIGHUP`), installed by `make install` into `~/.local/bin` and
   `~/.config/systemd/user`. A login service can start before the panel, hence the tray's
   wait-for-host behaviour (§5).
 - A/B against the prototype over repeated `--simulate` renders: per-segment RMS within the
@@ -302,7 +392,9 @@ designs against `scipy.signal.butter` and the approximations below.
    complementing raw load.
 4. **Memory layer:** a slow "heaviness" (low drone, or overall muffling) driven by
    `MemAvailable` or memory PSI; swap-in/out (`/proc/vmstat` `pswpin/pswpout`) as discrete drips.
-5. Config file (TOML) for ranges, gains and layer enable flags; hot reload.
+5. ~~Config file (TOML) for ranges, gains and layer enable flags; hot reload.~~ Done (§5,
+   "Configuration"). Still open: applying restart-only keys (`iface`, `net`, ...) on reload
+   by rebuilding the engine or source.
 6. Metrics thread (§7, low priority).
 
 ## 9. Open questions

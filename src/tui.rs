@@ -140,10 +140,14 @@ impl Tui {
             let d = d.max(prev - FALL * dt);
             self.disp.insert(row.label, d);
             let x = (d - DB_LO) / (DB_HI - DB_LO);
-            let c = color(row.group);
-            let num = if d > DB_LO { format!("{d:4.0}") } else { "   ·".into() };
+            let c = if row.muted { 240 } else { color(row.group) }; // muted: grey row, tail still fades
+            let num = if d > DB_LO { format!("{d:4.0}") } else if row.muted { " off".into() } else { "   ·".into() };
             let room = cols.saturating_sub(16 + 1 + 4 + 1 + BAR + 2 + NCOL + 2);
-            let info: String = row.info.chars().take(room).collect();
+            let info = if row.muted { format!("muted · {}", row.info) } else { row.info.clone() };
+            let mut info: String = info.chars().take(room).collect();
+            if row.muted {
+                info = format!("\x1b[38;5;240m{info}\x1b[0m");
+            }
             let _ = writeln!(f, "\x1b[38;5;{c}m{:<16}\x1b[0m {num} \x1b[38;5;{c}m{}\x1b[0m │{}│ {info}\x1b[K",
                 row.label, bar(x, BAR), strip(&row.bands, x, c));
         }

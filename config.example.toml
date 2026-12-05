@@ -1,0 +1,38 @@
+# ambient-cpu config: copy to ~/.config/ambient-cpu/config.toml (or pass --config FILE).
+# Every key is optional; the values shown are the defaults. Options given on the command line
+# override this file. SIGHUP (`systemctl --user reload ambient-cpu`) or "Reload config" in the
+# tray menu re-reads it: cpu-mode, mute, solo, [gain], [range], volume and tui-lag apply at
+# once, the rest after a restart. Errors are reported with their line; at start they stop
+# ambient-cpu, on a reload the running settings stay. Format: a subset of TOML (SPEC.md §5).
+
+# cpu-mode = "water"       # noise under the CPU blade and core tones: "water" or "fan"
+# iface = "wlan0"          # network interface; default: the default-route one, re-checked every 5 s
+# net = true               # network layer (false = --no-net)
+# ctxt = true              # context-switch crackle (false = --no-ctxt)
+# netlink = true           # false = read /proc/net/dev and /sys instead (Rust only)
+# tray = true              # tray icon (Rust only)
+# volume = 0.0             # master gain, dB
+# rate = 48000             # sample rate, Hz
+# block = 2048             # samples per control step
+# out = "auto"             # auto, alsa, pacat, aplay, pw-cat, stdout (alsa: Rust only)
+# device = "default"       # ALSA device (Rust only)
+# tui-lag = 60             # ms; default 60, or 0 with out = "stdout"
+
+# Channels: water, fan, blade, cores, crackle, rx, tx, ticks, ping, glitch, sweep.
+# mute and solo also take the groups cpu (water, fan, blade, cores), net (rx, tx) and
+# events (ticks, ping, glitch, sweep). With solo set, only those channels play.
+# mute = ["glitch"]
+# solo = ["water", "blade"]  # only the bed cpu-mode picked plays: water or fan
+
+[gain]
+# Level offset per channel in dB, on top of the levels in SPEC.md §4.
+# water = 0.0
+# ticks = -3.0
+
+[range]
+# Metric values mapped to the quietest / loudest (or sparsest / densest) end, as [lo, hi]
+# on a log scale. Tune ctxt per machine: --debug prints ctxt/s at idle and under load.
+# ctxt = [3000, 500000]        # context switches/s -> crackle density
+# net-bytes = [2000, 6e7]      # rx / tx bytes/s -> hiss level
+# net-packets = [20, 50000]    # packets/s -> tick density
+# retrans = [1, 300]           # retransmits per poll -> glitch intensity

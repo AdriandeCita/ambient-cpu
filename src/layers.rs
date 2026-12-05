@@ -1,5 +1,9 @@
 //! Sound layers (SPEC §4). Each `render` *adds* one block into the stereo buffers (l, r)
 //! and records the layer's own block RMS for the TUI.
+//!
+//! Every audible channel has a linear gain in `Mix` (0 = muted), applied on top of the SPEC §4
+//! levels: continuous channels fold it into their ramped gain, so a change is click-free; event
+//! channels scale each new one-shot and skip it when muted.
 
 use std::f64::consts::PI;
 
@@ -14,8 +18,114 @@ pub enum Group {
     Evt,
 }
 
+/// The audible channels (SPEC §4), as named in the config file and `--mute` / `--solo` / `--gain`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ch {
+    Water,
+    Fan,
+    Blade,
+    Cores,
+    Crackle,
+    Rx,
+    Tx,
+    Ticks,
+    Ping,
+    Glitch,
+    Sweep,
+}
+
+pub const NCH: usize = 11;
+
+impl Ch {
+    pub const ALL: [Ch; NCH] =
+        [Ch::Water, Ch::Fan, Ch::Blade, Ch::Cores, Ch::Crackle, Ch::Rx, Ch::Tx, Ch::Ticks, Ch::Ping, Ch::Glitch, Ch::Sweep];
+
+    pub fn name(self) -> &'static str {
+        ["water", "fan", "blade", "cores", "crackle", "rx", "tx", "ticks", "ping", "glitch", "sweep"][self as usize]
+    }
+
+    pub fn from_name(s: &str) -> Option<Ch> {
+        Ch::ALL.into_iter().find(|c| c.name() == s)
+    }
+
+    /// A channel name, or a group: `cpu` (water, fan, blade, cores), `net` (rx, tx),
+    /// `events` (ticks, ping, glitch, sweep).
+    pub fn expand(s: &str) -> Option<Vec<Ch>> {
+        use Ch::*;
+        match s {
+            "cpu" => Some(vec![Water, Fan, Blade, Cores]),
+            "net" => Some(vec![Rx, Tx]),
+            "events" => Some(vec![Ticks, Ping, Glitch, Sweep]),
+            _ => Ch::from_name(s).map(|c| vec![c]),
+        }
+    }
+}
+
+/// logmap ranges (SPEC §4.3, §4.4): (lo, hi) of the metric mapped to 0 ... 1.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Ranges {
+    pub ctxt: (f64, f64),        // context switches/s -> crackle density
+    pub net_bytes: (f64, f64),   // rx / tx bytes/s -> hiss level
+    pub net_packets: (f64, f64), // rx + tx packets/s -> tick density
+    pub retrans: (f64, f64),     // retransmits per poll -> glitch intensity
+}
+
+impl Default for Ranges {
+    fn default() -> Self {
+        Ranges { ctxt: (3e3, 5e5), net_bytes: (2e3, 6e7), net_packets: (20.0, 5e4), retrans: (1.0, 300.0) }
+    }
+}
+
+/// The noise under the CPU tones (`cpu-mode`, SPEC §4.1): only one of the two plays.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bed {
+    Water,
+    Fan,
+}
+
+impl Bed {
+    pub fn name(self) -> &'static str {
+        match self {
+            Bed::Water => "water",
+            Bed::Fan => "fan",
+        }
+    }
+
+    /// The channel of the bed that is *not* playing.
+    fn other(self) -> Ch {
+        match self {
+            Bed::Water => Ch::Fan,
+            Bed::Fan => Ch::Water,
+        }
+    }
+}
+
+/// What the config file can change while running (reloaded on SIGHUP / tray).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Mix {
+    pub gain: [f64; NCH], // linear, per `Ch`; 0 = muted
+    pub volume_db: f64,
+    pub ranges: Ranges,
+    pub bed: Bed,
+}
+
+impl Default for Mix {
+    fn default() -> Self {
+        Mix { gain: [1.0; NCH], volume_db: 0.0, ranges: Ranges::default(), bed: Bed::Water }
+    }
+}
+
+impl Mix {
+    /// Linear gain of a channel; 0 for the bed that `cpu-mode` didn't pick.
+    pub fn g(&self, c: Ch) -> f64 {
+        if c == self.bed.other() { 0.0 } else { self.gain[c as usize] }
+    }
+}
+
 /// One TUI row: what a channel sounds like right now and what drives it.
 pub struct Channel {
+    pub id: Ch,
+    pub muted: bool,
     pub group: Group,
     pub label: &'static str,
     pub level: f64,
@@ -23,8 +133,8 @@ pub struct Channel {
     pub info: String,
 }
 
-fn ch(group: Group, label: &'static str, level: f64, bands: Vec<(f64, f64, f64)>, info: String) -> Channel {
-    Channel { group, label, level, bands, info }
+fn ch(id: Ch, group: Group, label: &'static str, level: f64, bands: Vec<(f64, f64, f64)>, info: String) -> Channel {
+    Channel { id, muted: false, group, label, level, bands, info }
 }
 
 fn rms_of(sumsq: f64, n: usize) -> f64 {
@@ -37,10 +147,10 @@ fn fit(v: &mut Vec<f64>, n: usize) {
     }
 }
 
-// --------------------------------------------------------------------------- CPU: stream
+// --------------------------------------------------------------------------- CPU: water bed
 
-/// Light noise band at idle, widening into the lows and getting louder with load.
-pub struct StreamCpu {
+/// Brown-noise water: a trickle at idle that deepens into a rushing torrent with load.
+pub struct Water {
     sr: f64,
     rng: Rng,
     hp: [Biquad; 2],
@@ -58,9 +168,9 @@ pub struct StreamCpu {
     f_lp: f64,
 }
 
-impl StreamCpu {
+impl Water {
     pub fn new(sr: f64, rng: Rng) -> Self {
-        StreamCpu {
+        Water {
             sr,
             rng,
             hp: Default::default(),
@@ -73,19 +183,29 @@ impl StreamCpu {
             buf: [Vec::new(), Vec::new()],
             level: 0.0,
             load: 0.0,
-            f_hp: 650.0,
-            f_lp: 1900.0,
+            f_hp: WATER_HP.0,
+            f_lp: WATER_LP.0,
         }
     }
 
-    pub fn render(&mut self, load: f64, l: &mut [f64], r: &mut [f64]) {
+    pub fn render(&mut self, load: f64, mix: &Mix, l: &mut [f64], r: &mut [f64]) {
         let (sr, n) = (self.sr, l.len());
         let dt = n as f64 / sr;
-        // More brown body as load rises; light, airy noise near idle.
-        let (cw, cb) = (lerp(0.6, 0.25, load), lerp(0.2, 1.0, load));
         self.load = load;
-        self.f_hp = explerp(650.0, 28.0, load); // band opens downward
-        self.f_lp = explerp(1900.0, 4200.0, load); // and a little upward
+        self.f_hp = explerp(WATER_HP.0, WATER_HP.1, load); // band opens downward
+        self.f_lp = explerp(WATER_LP.0, WATER_LP.1, load); // and a little upward
+        // slow irregular swell, so it flows instead of hissing statically
+        if self.rng.uniform() < 0.08 {
+            self.flow_target = self.rng.range(-1.0, 1.0);
+        }
+        let m = self.flow.step(self.flow_target, dt);
+        let g = db(lerp(WATER_DB.0, WATER_DB.1, load)) * (1.0 + 0.25 * m) * mix.g(Ch::Water);
+        if g == 0.0 && self.g == 0.0 {
+            self.level = 0.0;
+            return; // not playing (other cpu-mode, or muted): skip the noise and filters
+        }
+        // Mostly brown (the body of the water), a little white for the surface.
+        let (cw, cb) = (lerp(0.35, 0.15, load), lerp(0.6, 1.0, load));
         let (hc, lc) = (Coefs::hp2(self.f_hp, sr), Coefs::lp1(self.f_lp, sr));
         for c in 0..2 {
             fit(&mut self.buf[c], n);
@@ -110,12 +230,6 @@ impl StreamCpu {
         }
         self.brown = [brl, brr];
         let k = self.norm.gain(ss, 2 * n, dt);
-        // slow irregular swell, so it flows instead of hissing statically
-        if self.rng.uniform() < 0.08 {
-            self.flow_target = self.rng.range(-1.0, 1.0);
-        }
-        let m = self.flow.step(self.flow_target, dt);
-        let g = db(lerp(-40.0, -15.0, load)) * (1.0 + 0.2 * m);
         let (g0, dg) = (self.g * k, (g - self.g) * k / n as f64);
         let mut ss = 0.0;
         for i in 0..n {
@@ -129,86 +243,44 @@ impl StreamCpu {
         self.level = rms_of(ss, n);
     }
 
-    pub fn channels(&self, out: &mut Vec<Channel>) {
-        out.push(ch(Group::Cpu, "cpu stream", self.level, vec![(self.f_hp, self.f_lp, 1.0)],
-            format!("load {:3.0}%  band {} – {}", self.load * 100.0, hz(self.f_hp), hz(self.f_lp))));
+    fn channel(&self) -> Channel {
+        ch(Ch::Water, Group::Cpu, "cpu water", self.level, vec![(self.f_hp, self.f_lp, 1.0)],
+            format!("load {:3.0}%  band {} – {}", self.load * 100.0, hz(self.f_hp), hz(self.f_lp)))
     }
 }
 
-// --------------------------------------------------------------------------- CPU: machine
+// --------------------------------------------------------------------------- CPU: fan bed
 
-const HARM: [f64; 12] = [2., 3., 4., 5., 6., 8., 10., 12., 15., 16., 20., 24.]; // of 55 Hz: always consonant
-const BASE: f64 = 55.0;
-
-struct Voice {
-    freq: f64,
-    rot: (f64, f64), // per-sample phasor rotation (cos, sin)
-    ph: (f64, f64),  // phasor (cos, sin)
-    pan: (f64, f64),
-    amp: f64,
-    bright: f64,
-}
-
-/// Machine room: fan + blade tone for total load, one voice per core.
-pub struct MachineCpu {
+/// Fan: mostly-correlated noise (sounds like one source) whose low-pass spins up with load.
+pub struct Fan {
     sr: f64,
     rng: Rng,
     lp: [Biquad; 2],
     norm: Norm,
-    fan_g: f64,
-    blade_g: f64,
-    blade_ph: (f64, f64),
-    voices: Vec<Voice>,
+    g: f64,
     buf: [Vec<f64>; 2],
-    vbuf: [Vec<f64>; 2],
     // for the TUI
+    level: f64,
     load: f64,
-    f_fan: f64,
-    f_blade: f64,
-    lv_fan: f64,
-    lv_blade: f64,
-    lv_cores: f64,
+    f_lp: f64,
 }
 
-impl MachineCpu {
-    pub fn new(sr: f64, ncores: usize, mut rng: Rng) -> Self {
-        let voices = (0..ncores)
-            .map(|i| {
-                let freq = BASE * HARM[i % HARM.len()] * (1.0 + 0.004 * (i / HARM.len()) as f64);
-                let w = 2.0 * PI * freq / sr;
-                let ph = rng.range(0.0, 2.0 * PI);
-                let p = if ncores == 1 { 0.5 } else { 0.15 + 0.7 * i as f64 / (ncores - 1) as f64 };
-                Voice { freq, rot: (w.cos(), w.sin()), ph: (ph.cos(), ph.sin()), pan: pan_gains(p), amp: 0.0, bright: 0.0 }
-            })
-            .collect();
-        MachineCpu {
-            sr,
-            rng,
-            lp: Default::default(),
-            norm: Norm::new(),
-            fan_g: 0.0,
-            blade_g: 0.0,
-            blade_ph: (1.0, 0.0),
-            voices,
-            buf: [Vec::new(), Vec::new()],
-            vbuf: [Vec::new(), Vec::new()],
-            load: 0.0,
-            f_fan: 200.0,
-            f_blade: 36.0,
-            lv_fan: 0.0,
-            lv_blade: 0.0,
-            lv_cores: 0.0,
-        }
+impl Fan {
+    pub fn new(sr: f64, rng: Rng) -> Self {
+        Fan { sr, rng, lp: Default::default(), norm: Norm::new(), g: 0.0, buf: [Vec::new(), Vec::new()], level: 0.0, load: 0.0, f_lp: FAN_LP.0 }
     }
 
-    pub fn render(&mut self, load: f64, cores: Option<&[f64]>, l: &mut [f64], r: &mut [f64]) {
+    pub fn render(&mut self, load: f64, mix: &Mix, l: &mut [f64], r: &mut [f64]) {
         let (sr, n) = (self.sr, l.len());
-        let (dt, nf) = (n as f64 / sr, n as f64);
-
-        // fan: mostly-correlated noise (sounds like one source), cutoff spins up with load
+        let dt = n as f64 / sr;
         self.load = load;
-        self.f_fan = explerp(200.0, 2600.0, load);
-        let c = Coefs::lp2(self.f_fan, sr);
+        self.f_lp = explerp(FAN_LP.0, FAN_LP.1, load);
+        let g = db(lerp(FAN_DB.0, FAN_DB.1, load)) * mix.g(Ch::Fan);
+        if g == 0.0 && self.g == 0.0 {
+            self.level = 0.0;
+            return;
+        }
+        let c = Coefs::lp2(self.f_lp, sr);
         self.lp[0].c = c;
         self.lp[1].c = c;
         fit(&mut self.buf[0], n);
@@ -223,8 +295,7 @@ impl MachineCpu {
             ss += a * a + b * b;
         }
         let k = self.norm.gain(ss, 2 * n, dt);
-        let g = db(lerp(-42.0, -18.0, load));
-        let (g0, dg) = (self.fan_g * k, (g - self.fan_g) * k / nf);
+        let (g0, dg) = (self.g * k, (g - self.g) * k / n as f64);
         let mut ss = 0.0;
         for i in 0..n {
             let gi = g0 + dg * i as f64;
@@ -233,8 +304,83 @@ impl MachineCpu {
             r[i] += b;
             ss += a * a + b * b;
         }
-        self.fan_g = g;
-        self.lv_fan = rms_of(ss, n);
+        self.g = g;
+        self.level = rms_of(ss, n);
+    }
+
+    fn channel(&self) -> Channel {
+        ch(Ch::Fan, Group::Cpu, "cpu fan", self.level, vec![(20.0, self.f_lp, 1.0)],
+            format!("load {:3.0}%  lowpass {}", self.load * 100.0, hz(self.f_lp)))
+    }
+}
+
+// Bed constants (SPEC §4.1): (idle, full load).
+const WATER_HP: (f64, f64) = (420.0, 30.0); // Hz, 2nd-order high-pass
+const WATER_LP: (f64, f64) = (1100.0, 2000.0); // Hz, 1st-order low-pass
+const WATER_DB: (f64, f64) = (-42.0, -18.0);
+const FAN_LP: (f64, f64) = (140.0, 1300.0); // Hz, 2nd-order low-pass
+const FAN_DB: (f64, f64) = (-45.0, -21.0);
+
+// --------------------------------------------------------------------------- CPU: tones
+
+const HARM: [f64; 12] = [2., 3., 4., 5., 6., 8., 10., 12., 15., 16., 20., 24.]; // of 55 Hz: always consonant
+const BASE: f64 = 55.0;
+
+struct Voice {
+    freq: f64,
+    rot: (f64, f64), // per-sample phasor rotation (cos, sin)
+    ph: (f64, f64),  // phasor (cos, sin)
+    pan: (f64, f64),
+    amp: f64,
+    bright: f64,
+}
+
+/// The CPU layer: a noise bed (water or fan) and a blade tone for total load, one voice per core.
+pub struct Cpu {
+    sr: f64,
+    water: Water,
+    fan: Fan,
+    blade_g: f64,
+    blade_ph: (f64, f64),
+    voices: Vec<Voice>,
+    vbuf: [Vec<f64>; 2],
+    // for the TUI
+    f_blade: f64,
+    lv_blade: f64,
+    lv_cores: f64,
+}
+
+impl Cpu {
+    pub fn new(sr: f64, ncores: usize, mut rng: Rng) -> Self {
+        let voices = (0..ncores)
+            .map(|i| {
+                let freq = BASE * HARM[i % HARM.len()] * (1.0 + 0.004 * (i / HARM.len()) as f64);
+                let w = 2.0 * PI * freq / sr;
+                let ph = rng.range(0.0, 2.0 * PI);
+                let p = if ncores == 1 { 0.5 } else { 0.15 + 0.7 * i as f64 / (ncores - 1) as f64 };
+                Voice { freq, rot: (w.cos(), w.sin()), ph: (ph.cos(), ph.sin()), pan: pan_gains(p), amp: 0.0, bright: 0.0 }
+            })
+            .collect();
+        Cpu {
+            sr,
+            water: Water::new(sr, rng.fork()),
+            fan: Fan::new(sr, rng.fork()),
+            blade_g: 0.0,
+            blade_ph: (1.0, 0.0),
+            voices,
+            vbuf: [Vec::new(), Vec::new()],
+            f_blade: 36.0,
+            lv_blade: 0.0,
+            lv_cores: 0.0,
+        }
+    }
+
+    pub fn render(&mut self, load: f64, cores: Option<&[f64]>, mix: &Mix, l: &mut [f64], r: &mut [f64]) {
+        let (sr, n) = (self.sr, l.len());
+        let nf = n as f64;
+
+        self.water.render(load, mix, l, r);
+        self.fan.render(load, mix, l, r);
 
         // blade-pass tone with a couple of harmonics (mono, both channels)
         let f = lerp(36.0, 125.0, load);
@@ -242,7 +388,7 @@ impl MachineCpu {
         let w = 2.0 * PI * f / sr;
         let (rc, rs) = (w.cos(), w.sin());
         let (mut pc, mut ps) = self.blade_ph;
-        let g = db(lerp(-50.0, -30.0, load));
+        let g = db(lerp(-50.0, -30.0, load)) * mix.g(Ch::Blade);
         let (g0, dg) = (self.blade_g, (g - self.blade_g) / nf);
         let mut ss = 0.0;
         for i in 0..n {
@@ -261,7 +407,7 @@ impl MachineCpu {
 
         // per-core voices
         let Some(cores) = cores.filter(|c| c.len() == self.voices.len()) else { return };
-        let norm = db(-30.0) / (self.voices.len() as f64 / 4.0).max(1.0).sqrt();
+        let norm = db(-30.0) / (self.voices.len() as f64 / 4.0).max(1.0).sqrt() * mix.g(Ch::Cores);
         fit(&mut self.vbuf[0], n);
         fit(&mut self.vbuf[1], n);
         self.vbuf[0].fill(0.0);
@@ -310,33 +456,28 @@ impl MachineCpu {
         self.lv_cores = rms_of(ss, n);
     }
 
-    pub fn channels(&self, out: &mut Vec<Channel>) {
+    pub fn channels(&self, bed: Bed, out: &mut Vec<Channel>) {
         let f = self.f_blade;
         let amax = self.voices.iter().fold(0.0f64, |m, v| m.max(v.amp)).max(1e-9);
         let mut tones: Vec<_> = self.voices.iter().map(|v| (v.freq, v.freq, v.amp / amax)).collect();
         tones.extend(self.voices.iter().map(|v| (2.0 * v.freq, 2.0 * v.freq, 0.45 * v.bright * v.amp / amax)));
         const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
         let spark: String = self.voices.iter().map(|v| SPARK[((v.bright * 8.0) as usize).min(7)]).collect();
-        out.push(ch(Group::Cpu, "cpu fan", self.lv_fan, vec![(20.0, self.f_fan, 1.0)],
-            format!("load {:3.0}%  lowpass {}", self.load * 100.0, hz(self.f_fan))));
-        out.push(ch(Group::Cpu, "cpu blade tone", self.lv_blade,
+        out.push(match bed {
+            Bed::Water => self.water.channel(),
+            Bed::Fan => self.fan.channel(),
+        });
+        out.push(ch(Ch::Blade, Group::Cpu, "cpu blade tone", self.lv_blade,
             vec![(f, f, 1.0), (2.0 * f, 2.0 * f, 0.35), (3.0 * f, 3.0 * f, 0.12)], format!("{} + harmonics", hz(f))));
-        out.push(ch(Group::Cpu, "cpu core voices", self.lv_cores, tones, format!("cores {spark}")));
+        out.push(ch(Ch::Cores, Group::Cpu, "cpu core voices", self.lv_cores, tones, format!("cores {spark}")));
     }
-}
-
-pub enum Cpu {
-    Stream(StreamCpu),
-    Machine(MachineCpu),
 }
 
 // --------------------------------------------------------------------------- crackle
 
-/// Relay-like ticks; density follows context switches/s on a log scale.
+/// Wooden knocks; density follows context switches/s on a log scale.
 pub struct Crackle {
     sr: f64,
-    lo: f64,
-    hi: f64,
     rng: Rng,
     clicks: Vec<Vec<f64>>,
     shots: OneShots,
@@ -346,29 +487,32 @@ pub struct Crackle {
 }
 
 impl Crackle {
-    pub fn new(sr: f64, lo: f64, hi: f64, mut rng: Rng) -> Self {
-        let clicks = (0..10).map(|_| make_click(&mut rng, sr, 7.0, (700.0, 4200.0), 1.1)).collect();
-        Crackle { sr, lo, hi, rng, clicks, shots: OneShots::new(), level: 0.0, ctxt: 0.0, density: 0.0 }
+    pub fn new(sr: f64, mut rng: Rng) -> Self {
+        let clicks = (0..10).map(|_| make_knock(sr, 480.0 * (880.0f64 / 480.0).powf(rng.uniform()), 40.0, 9.0)).collect();
+        Crackle { sr, rng, clicks, shots: OneShots::new(), level: 0.0, ctxt: 0.0, density: 0.0 }
     }
 
-    pub fn render(&mut self, ctxt_rate: f64, l: &mut [f64], r: &mut [f64]) {
+    pub fn render(&mut self, ctxt_rate: f64, mix: &Mix, l: &mut [f64], r: &mut [f64]) {
         let n = l.len();
-        let x = logmap(ctxt_rate, self.lo, self.hi);
+        let (lo, hi) = mix.ranges.ctxt;
+        let x = logmap(ctxt_rate, lo, hi);
         let density = 0.3 * 200f64.powf(x); // 0.3/s at the low end ... 60/s at the high end
         self.ctxt = ctxt_rate;
         self.density = density;
         for _ in 0..self.rng.poisson(density * n as f64 / self.sr) {
             let c = &self.clicks[self.rng.below(self.clicks.len())];
-            let g = db(-29.0) * self.rng.range(0.4, 1.0);
+            let g = db(-35.0) * self.rng.range(0.4, 1.0) * mix.g(Ch::Crackle);
             let p = self.rng.range(0.15, 0.85);
             let off = self.rng.below(n);
-            self.shots.add(c, g, p, off);
+            if g > 0.0 {
+                self.shots.add(c, g, p, off);
+            }
         }
         self.level = self.shots.take(l, r);
     }
 
     pub fn channels(&self, out: &mut Vec<Channel>) {
-        out.push(ch(Group::Ctxt, "ctxt crackle", self.level, vec![(700.0, 4200.0, 1.0)],
+        out.push(ch(Ch::Crackle, Group::Ctxt, "ctxt crackle", self.level, vec![(480.0, 880.0, 1.0), (1325.0, 2430.0, 0.18)],
             format!("{:7.1}k ctxt/s → {:4.1} clicks/s", self.ctxt / 1e3, self.density)));
     }
 }
@@ -447,9 +591,10 @@ impl Net {
     }
 
     /// Bit-crushed, packet-gated data hiss for one direction, added into (l, r).
-    fn hiss(rng: &mut Rng, h: &mut Hiss, mono: &mut [f64], lvl: f64, duck: f64, l: &mut [f64], r: &mut [f64]) {
+    #[allow(clippy::too_many_arguments)]
+    fn hiss(rng: &mut Rng, h: &mut Hiss, mono: &mut [f64], lvl: f64, duck: f64, gain: f64, l: &mut [f64], r: &mut [f64]) {
         let n = mono.len();
-        let g = if lvl < 0.02 { 0.0 } else { db(lerp(-44.0, -21.0, lvl)) * (lvl / 0.08).min(1.0) * duck };
+        let g = if lvl < 0.02 { 0.0 } else { db(lerp(-44.0, -21.0, lvl)) * (lvl / 0.08).min(1.0) * duck * gain };
         let g0 = h.g;
         h.g = g;
         h.level = 0.0;
@@ -505,48 +650,57 @@ impl Net {
         out
     }
 
-    pub fn render(&mut self, m: &Metrics, l: &mut [f64], r: &mut [f64]) {
+    pub fn render(&mut self, m: &Metrics, mix: &Mix, l: &mut [f64], r: &mut [f64]) {
         let (sr, n) = (self.sr, l.len());
         let dt = n as f64 / sr;
-        let lr = self.rx.smooth.step(logmap(m.rx_bps, 2e3, 6e7), dt);
-        let lt = self.tx.smooth.step(logmap(m.tx_bps, 2e3, 6e7), dt);
+        let rg = &mix.ranges;
+        let lr = self.rx.smooth.step(logmap(m.rx_bps, rg.net_bytes.0, rg.net_bytes.1), dt);
+        let lt = self.tx.smooth.step(logmap(m.tx_bps, rg.net_bytes.0, rg.net_bytes.1), dt);
         self.duck = (self.duck - dt).max(0.0);
         let duck = if self.duck > 0.0 { 0.15 } else { 1.0 };
         fit(&mut self.mono, n);
-        Self::hiss(&mut self.rng, &mut self.rx, &mut self.mono, lr, duck, l, r);
-        Self::hiss(&mut self.rng, &mut self.tx, &mut self.mono, lt, duck, l, r);
+        Self::hiss(&mut self.rng, &mut self.rx, &mut self.mono, lr, duck, mix.g(Ch::Rx), l, r);
+        Self::hiss(&mut self.rng, &mut self.tx, &mut self.mono, lt, duck, mix.g(Ch::Tx), l, r);
 
         // packet ticks
         let pps = m.rx_pps + m.tx_pps;
-        let dens = 40.0 * logmap(pps, 20.0, 5e4).powf(1.5);
+        let dens = 40.0 * logmap(pps, rg.net_packets.0, rg.net_packets.1).powf(1.5);
         self.tick_rate = dens;
         let rx_share = if pps > 0.0 { m.rx_pps / pps } else { 0.5 };
         for _ in 0..self.rng.poisson(dens * dt) {
             let t = &self.ticks[self.rng.below(self.ticks.len())];
-            let g = db(-35.0) * self.rng.range(0.5, 1.0);
+            let g = db(-35.0) * self.rng.range(0.5, 1.0) * mix.g(Ch::Ticks);
             let p = if self.rng.uniform() < rx_share { 0.25 } else { 0.75 };
             let off = self.rng.below(n);
-            self.sh_ticks.add(t, g, p, off);
+            if g > 0.0 {
+                self.sh_ticks.add(t, g, p, off);
+            }
         }
 
         // new TCP connections
         self.count.conns += m.conns;
         self.count.retrans += m.retrans;
         for _ in 0..m.conns.min(4) {
-            let g = self.rng.range(0.6, 1.0);
+            let g = self.rng.range(0.6, 1.0) * mix.g(Ch::Ping);
             let p = self.rng.range(0.35, 0.65);
             let off = self.rng.below(n);
-            self.sh_ping.add(&self.ping, g, p, off);
+            if g > 0.0 {
+                self.sh_ping.add(&self.ping, g, p, off);
+            }
         }
 
         // retransmits
         self.glitch_cool = (self.glitch_cool - dt).max(0.0);
         if m.retrans > 0 && self.glitch_cool == 0.0 {
-            let g = self.glitch(logmap(m.retrans as f64, 1.0, 300.0));
+            let g = self.glitch(logmap(m.retrans as f64, rg.retrans.0, rg.retrans.1));
             let p = self.rng.range(0.4, 0.6);
             let off = self.rng.below(n);
-            self.sh_glitch.add(&g, 1.0, p, off);
-            self.duck = g.len() as f64 / sr;
+            let gain = mix.g(Ch::Glitch);
+            if gain > 0.0 {
+                // the hiss only drops back for a glitch you can hear
+                self.sh_glitch.add(&g, gain, p, off);
+                self.duck = g.len() as f64 / sr;
+            }
             self.glitch_cool = 0.45;
             self.count.glitches += 1;
         }
@@ -555,7 +709,10 @@ impl Net {
         if let Some(ev) = m.link_event {
             self.link = Some((ev, m.link_iface.clone().unwrap_or_default()));
             let s = if ev == LinkEvent::Up { &self.sweep_up } else { &self.sweep_down };
-            self.sh_sweep.add(s, 1.0, 0.5, 0);
+            let gain = mix.g(Ch::Sweep);
+            if gain > 0.0 {
+                self.sh_sweep.add(s, gain, 0.5, 0);
+            }
         }
 
         self.lv = [self.sh_ticks.take(l, r), self.sh_ping.take(l, r), self.sh_glitch.take(l, r), self.sh_sweep.take(l, r)];
@@ -572,14 +729,14 @@ impl Net {
         };
         let c = &self.count;
         out.extend([
-            ch(Group::Net, "net rx hiss  L", self.rx.level, vec![(1100.0, 2900.0, 1.0)], format!("rx {}", rate(m.rx_bps))),
-            ch(Group::Net, "net tx hiss  R", self.tx.level, vec![(2600.0, 6200.0, 1.0)], format!("tx {}", rate(m.tx_bps))),
-            ch(Group::Evt, "packet ticks", self.lv[0], vec![(4600.0, 6600.0, 1.0)],
+            ch(Ch::Rx, Group::Net, "net rx hiss  L", self.rx.level, vec![(1100.0, 2900.0, 1.0)], format!("rx {}", rate(m.rx_bps))),
+            ch(Ch::Tx, Group::Net, "net tx hiss  R", self.tx.level, vec![(2600.0, 6200.0, 1.0)], format!("tx {}", rate(m.tx_bps))),
+            ch(Ch::Ticks, Group::Evt, "packet ticks", self.lv[0], vec![(4600.0, 6600.0, 1.0)],
                 format!("{pps:7.0} pkt/s → {:4.1} ticks/s", self.tick_rate)),
-            ch(Group::Evt, "new-conn ping", self.lv[1], vec![(1320.0, 1500.0, 1.0)], format!("{} connections so far", c.conns)),
-            ch(Group::Evt, "retrans glitch", self.lv[2], vec![(70.0, 4000.0, 1.0)],
+            ch(Ch::Ping, Group::Evt, "new-conn ping", self.lv[1], vec![(1320.0, 1500.0, 1.0)], format!("{} connections so far", c.conns)),
+            ch(Ch::Glitch, Group::Evt, "retrans glitch", self.lv[2], vec![(70.0, 4000.0, 1.0)],
                 format!("{} retransmits, {} bursts", c.retrans, c.glitches)),
-            ch(Group::Evt, "link sweep", self.lv[3], vec![(70.0, 620.0 * 3.0, 1.0)], link),
+            ch(Ch::Sweep, Group::Evt, "link sweep", self.lv[3], vec![(70.0, 620.0 * 3.0, 1.0)], link),
         ]);
     }
 }

@@ -374,11 +374,19 @@ impl OneShots {
 
 // --------------------------------------------------------------------------- precomputed sounds
 
-pub fn make_click(rng: &mut Rng, sr: f64, length_ms: f64, band: (f64, f64), decay_ms: f64) -> Vec<f64> {
+/// Wood-block knock: a damped sine at f plus a faster-decaying inharmonic partial at 2.76 f
+/// (weight 0.18), 0.5 ms attack. Pitched and short, so it stands out from band-passed noise.
+pub fn make_knock(sr: f64, f: f64, length_ms: f64, decay_ms: f64) -> Vec<f64> {
     let n = (sr * length_ms / 1000.0) as usize;
-    let mut bp = Bandpass::new(band.0, band.1, sr);
-    let tau = sr * decay_ms / 1000.0;
-    let mut w: Vec<f64> = (0..n).map(|i| bp.tick(rng.normal()) * (-(i as f64) / tau).exp()).collect();
+    let tau = decay_ms / 1000.0;
+    let mut w: Vec<f64> = (0..n)
+        .map(|i| {
+            let t = i as f64 / sr;
+            let body = (2.0 * PI * f * t).sin() * (-t / tau).exp();
+            let partial = 0.18 * (2.0 * PI * 2.76 * f * t).sin() * (-t / (0.4 * tau)).exp();
+            (body + partial) * (t / 0.0005).min(1.0)
+        })
+        .collect();
     let peak = w.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-12);
     w.iter_mut().for_each(|x| *x /= peak);
     w

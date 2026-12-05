@@ -1,4 +1,4 @@
-//! System tray icon (StatusNotifierItem over D-Bus, via ksni): Pause/Resume and Exit.
+//! System tray icon (StatusNotifierItem over D-Bus, via ksni): Pause/Resume, Reload config and Exit.
 //!
 //! The icon is the radiation trefoil, U+2622 ☢, drawn from its geometry rather than from a font,
 //! so it doesn't depend on which fonts are installed: black on a yellow disc while playing, grey
@@ -49,6 +49,12 @@ impl Tray for AppTray {
             StandardItem {
                 label: if sys::paused() { "Resume" } else { "Pause" }.into(),
                 activate: Box::new(|_| sys::toggle_pause()),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Reload config".into(),
+                activate: Box::new(|_| sys::request_reload()),
                 ..Default::default()
             }
             .into(),

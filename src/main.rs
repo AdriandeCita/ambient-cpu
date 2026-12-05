@@ -2,6 +2,7 @@
 //! prototype/ambient-cpu.py; SPEC.md is the source of truth for every mapping and constant).
 
 mod alsa;
+mod config;
 mod dsp;
 mod engine;
 mod layers;
@@ -18,6 +19,9 @@ use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use std::path::PathBuf;
+
+use config::Settings;
 use dsp::Rng;
 use engine::{Config, Engine};
 use source::{LiveSource, Metrics, SimSource};
@@ -27,11 +31,19 @@ ambient-cpu - ambient sonification of CPU and network activity
 
 usage: ambient-cpu [options]
 
-  --cpu-mode machine|stream   CPU sound: machine room with per-core tones (default), or water
+  --config FILE               config file (default ~/.config/ambient-cpu/config.toml, if present);
+                              options given here override it; SIGHUP or the tray reloads it
+  --no-config                 ignore the config file
+  --cpu-mode water|fan        noise under the CPU blade and core tones: water (default) or fan
   --iface IF                  network interface (default: default-route one, re-checked every 5 s)
   --no-net, --no-ctxt         turn off the network layer / the context-switch crackle
   --no-netlink                read interfaces from /proc/net/dev and /sys carrier files, not netlink
-  --no-tray                   no system tray icon (Pause/Resume, Exit); SIGUSR1 also toggles pause
+  --no-tray                   no system tray icon (Pause/Resume, Reload config, Exit); SIGUSR1
+                              also toggles pause
+  --mute LIST, --solo LIST    silence these channels / play only these (comma-separated):
+                              water fan blade cores crackle rx tx ticks ping glitch sweep,
+                              or the groups cpu, net, events
+  --gain CH=DB                level offset in dB for one channel (repeatable)
   --ctxt-lo N, --ctxt-hi N    ctxt/s mapped to the sparsest / densest crackle (3000, 500000)
   --volume dB                 master gain in dB (0)
   --rate Hz, --block N        sample rate (48000), samples per control step (2048)
@@ -48,26 +60,15 @@ usage: ambient-cpu [options]
   -h, --help                  show this help
 ";
 
-struct Args {
-    machine: bool,
-    iface: Option<String>,
-    no_net: bool,
-    no_tray: bool,
-    no_netlink: bool,
-    no_ctxt: bool,
-    ctxt_lo: f64,
-    ctxt_hi: f64,
-    volume: f64,
-    rate: u32,
-    block: usize,
-    out: String,
-    device: String,
+/// Command-line options that are not settings (no config-file equivalent).
+struct Cli {
+    config: Option<PathBuf>,
+    no_config: bool,
     simulate: bool,
     render: Option<String>,
     duration: f64,
     debug: bool,
     tui: bool,
-    tui_lag: Option<f64>,
 }
 
 fn die(msg: &str) -> ! {
@@ -75,28 +76,11 @@ fn die(msg: &str) -> ! {
     std::process::exit(2);
 }
 
-fn parse_args() -> Args {
-    let mut a = Args {
-        machine: true,
-        iface: None,
-        no_net: false,
-        no_tray: false,
-        no_netlink: false,
-        no_ctxt: false,
-        ctxt_lo: 3e3,
-        ctxt_hi: 5e5,
-        volume: 0.0,
-        rate: 48000,
-        block: 2048,
-        out: "auto".into(),
-        device: "default".into(),
-        simulate: false,
-        render: None,
-        duration: 60.0,
-        debug: false,
-        tui: false,
-        tui_lag: None,
-    };
+/// Apply the command line on top of `s` (defaults + config file), so it always wins; returns
+/// the command-line-only options. Exits on a bad argument. Pure in argv, so a config reload
+/// can run it again.
+fn parse_cli(s: &mut Settings) -> Cli {
+    let mut a = Cli { config: None, no_config: false, simulate: false, render: None, duration: 60.0, debug: false, tui: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -112,50 +96,95 @@ fn parse_args() -> Args {
                 print!("{USAGE}");
                 std::process::exit(0);
             }
-            "--cpu-mode" => match val("--cpu-mode").as_str() {
-                "stream" => a.machine = false,
-                "machine" => a.machine = true,
-                v => die(&format!("--cpu-mode: invalid choice '{v}' (stream, machine)")),
+            "--config" => a.config = Some(PathBuf::from(val("--config"))),
+            "--no-config" => a.no_config = true,
+            "--cpu-mode" => match config::cpu_mode(&val("--cpu-mode")) {
+                Ok(b) => s.bed = b,
+                Err(e) => die(&format!("--cpu-mode: {e}")),
             },
-            "--iface" => a.iface = Some(val("--iface")),
-            "--no-net" => a.no_net = true,
-            "--no-tray" => a.no_tray = true,
-            "--no-netlink" => a.no_netlink = true,
-            "--no-ctxt" => a.no_ctxt = true,
-            "--ctxt-lo" => a.ctxt_lo = num("--ctxt-lo", val("--ctxt-lo")),
-            "--ctxt-hi" => a.ctxt_hi = num("--ctxt-hi", val("--ctxt-hi")),
-            "--volume" => a.volume = num("--volume", val("--volume")),
-            "--rate" => a.rate = num("--rate", val("--rate")),
-            "--block" => a.block = num("--block", val("--block")),
+            "--iface" => s.iface = Some(val("--iface")),
+            "--no-net" => s.net = false,
+            "--no-tray" => s.tray = false,
+            "--no-netlink" => s.netlink = false,
+            "--no-ctxt" => s.ctxt = false,
+            "--mute" => s.mute = config::channel_list(&val("--mute")).unwrap_or_else(|e| die(&format!("--mute: {e}"))),
+            "--solo" => s.solo = config::channel_list(&val("--solo")).unwrap_or_else(|e| die(&format!("--solo: {e}"))),
+            "--gain" => config::gain_arg(&val("--gain"), s).unwrap_or_else(|e| die(&format!("--gain: {e}"))),
+            "--ctxt-lo" => s.ranges.ctxt.0 = num("--ctxt-lo", val("--ctxt-lo")),
+            "--ctxt-hi" => s.ranges.ctxt.1 = num("--ctxt-hi", val("--ctxt-hi")),
+            "--volume" => s.volume = num("--volume", val("--volume")),
+            "--rate" => s.rate = num("--rate", val("--rate")),
+            "--block" => s.block = num("--block", val("--block")),
             "--out" => {
-                a.out = val("--out");
-                if !["auto", "alsa", "pacat", "aplay", "pw-cat", "stdout"].contains(&a.out.as_str()) {
-                    die(&format!("--out: invalid choice '{}'", a.out));
+                s.out = val("--out");
+                if !config::OUTS.contains(&s.out.as_str()) {
+                    die(&format!("--out: invalid choice '{}'", s.out));
                 }
             }
-            "--device" => a.device = val("--device"),
+            "--device" => s.device = val("--device"),
             "--simulate" => a.simulate = true,
             "--render" => a.render = Some(val("--render")),
             "--duration" => a.duration = num("--duration", val("--duration")),
             "--debug" => a.debug = true,
             "--tui" => a.tui = true,
-            "--tui-lag" => a.tui_lag = Some(num("--tui-lag", val("--tui-lag"))),
+            "--tui-lag" => s.tui_lag = Some(num("--tui-lag", val("--tui-lag"))),
             _ => die(&format!("unrecognized argument '{arg}'")),
         }
     }
-    if a.rate < 8000 || a.block == 0 {
-        die("--rate must be >= 8000 and --block > 0");
-    }
-    if !(a.ctxt_lo > 0.0 && a.ctxt_hi > a.ctxt_lo) {
-        die("need 0 < --ctxt-lo < --ctxt-hi");
-    }
-    if a.tui && a.render.is_some() {
-        die("--tui needs realtime output; it cannot be used with --render");
-    }
-    if a.tui && !sys::stderr_is_tty() {
-        die("--tui draws on stderr, which is not a terminal");
+    if !s.volume.is_finite() {
+        die("--volume must be a finite number");
     }
     a
+}
+
+/// Where the config file is, and whether it must exist.
+struct ConfigFile {
+    path: Option<PathBuf>,
+    required: bool,
+}
+
+impl ConfigFile {
+    /// Defaults, then the file, then the command line. Returns the settings and whether a
+    /// file was read.
+    fn load(&self) -> Result<(Settings, bool), String> {
+        let mut s = Settings::default();
+        let read = match &self.path {
+            Some(p) => config::load_file(p, self.required, &mut s)?,
+            None => false,
+        };
+        parse_cli(&mut s);
+        s.validate().map_err(|e| match (&self.path, read) {
+            (Some(p), true) => format!("{} (with the command line): {e}", p.display()),
+            _ => e,
+        })?;
+        Ok((s, read))
+    }
+
+    /// Re-read the file (SIGHUP, tray). Mix, volume and tui-lag apply now; a bad file is
+    /// reported and the running settings stay.
+    fn reload(&self, running: &mut Settings, eng: &mut Engine) {
+        match self.load() {
+            Err(e) => eprintln!("ambient-cpu: config not reloaded: {e}"),
+            Ok((new, read)) => {
+                let later = running.restart_only_changes(&new);
+                running.take_live(new);
+                eng.set_mix(running.mix());
+                let what = match (&self.path, read) {
+                    (Some(p), true) => p.display().to_string(),
+                    _ => "no config file, defaults".into(),
+                };
+                let mix = running.mix_summary().unwrap_or_else(|| "all channels on".into());
+                eprintln!("ambient-cpu: reloaded config ({what}): cpu-mode {}; {mix}", running.bed.name());
+                if !later.is_empty() {
+                    eprintln!("ambient-cpu: changed {} (apply after a restart)", later.join(", "));
+                }
+            }
+        }
+    }
+}
+
+fn tui_lag(s: &Settings) -> f64 {
+    s.tui_lag.unwrap_or(if s.out == "stdout" { 0.0 } else { 60.0 }) / 1000.0
 }
 
 enum Src {
@@ -227,7 +256,7 @@ impl Drop for Output {
 }
 
 /// Native ALSA (preferred), a player's stdin, or stdout.
-fn open_output(args: &Args, sr: u32, block: usize) -> Output {
+fn open_output(args: &Settings, sr: u32, block: usize) -> Output {
     if args.out == "stdout" {
         return Output::Stdout(io::stdout().lock());
     }
@@ -315,16 +344,41 @@ fn render_wav(path: &str, sr: u32, blocks: usize, n: usize, eng: &mut Engine, sr
 }
 
 fn main() {
-    let args = parse_args();
+    // the command line alone first: it can be wrong, and it says where the config file is
+    let cli = parse_cli(&mut Settings::default());
+    if cli.no_config && cli.config.is_some() {
+        die("--config and --no-config exclude each other");
+    }
+    let conf = ConfigFile {
+        path: if cli.no_config { None } else { cli.config.clone().or_else(config::default_path) },
+        required: cli.config.is_some(),
+    };
+    let (mut cfg, read) = conf.load().unwrap_or_else(|e| {
+        eprintln!("ambient-cpu: error: {e}");
+        std::process::exit(2);
+    });
+    if read {
+        eprintln!("ambient-cpu: config {}", conf.path.as_ref().unwrap().display());
+    }
+    match cfg.mix_summary() {
+        Some(mix) => eprintln!("ambient-cpu: cpu-mode {}; mix: {mix}", cfg.bed.name()),
+        None => eprintln!("ambient-cpu: cpu-mode {}", cfg.bed.name()),
+    }
+    if cli.tui && cli.render.is_some() {
+        die("--tui needs realtime output; it cannot be used with --render");
+    }
+    if cli.tui && !sys::stderr_is_tty() {
+        die("--tui draws on stderr, which is not a terminal");
+    }
     sys::install_signal_handlers();
-    let (sr, n) = (args.rate, args.block);
+    let (sr, n) = (cfg.rate, cfg.block);
     let mut rng = Rng::from_entropy();
 
-    let mut src = if args.simulate {
+    let mut src = if cli.simulate {
         Src::Sim(SimSource::new(rng.fork()))
     } else {
-        let s = LiveSource::new(args.iface.clone(), !args.no_net, !args.no_netlink, args.debug);
-        if !args.no_net {
+        let s = LiveSource::new(cfg.iface.clone(), cfg.net, cfg.netlink, cli.debug);
+        if cfg.net {
             let via = if s.uses_netlink() { "netlink" } else { "procfs" };
             eprintln!("ambient-cpu: network interface = {} (via {via})", s.iface.as_deref().unwrap_or("None"));
         }
@@ -334,16 +388,11 @@ fn main() {
         Src::Sim(s) => s.n,
         Src::Live(s) => s.ncores(),
     };
-    let cfg = Config {
-        machine: args.machine,
-        ctxt: (!args.no_ctxt).then_some((args.ctxt_lo, args.ctxt_hi)),
-        net: !args.no_net,
-        volume_db: args.volume,
-    };
-    let mut eng = Engine::new(sr as f64, &cfg, ncores, &mut rng);
+    let layers = Config { ctxt: cfg.ctxt, net: cfg.net };
+    let mut eng = Engine::new(sr as f64, &layers, cfg.mix(), ncores, &mut rng);
 
-    if let Some(path) = &args.render {
-        let blocks = (args.duration * sr as f64 / n as f64) as usize;
+    if let Some(path) = &cli.render {
+        let blocks = (cli.duration * sr as f64 / n as f64) as usize;
         if let Err(e) = render_wav(path, sr, blocks, n, &mut eng, &mut src) {
             eprintln!("ambient-cpu: {path}: {e}");
             std::process::exit(1);
@@ -351,25 +400,24 @@ fn main() {
         return;
     }
 
-    let mut out = Some(open_output(&args, sr, n));
+    let mut out = Some(open_output(&cfg, sr, n));
     #[cfg(feature = "tray")]
-    let tray = if args.no_tray { None } else { tray::TrayIcon::spawn() };
+    let tray = if cfg.tray { tray::TrayIcon::spawn() } else { None };
     let refresh_tray = || {
         #[cfg(feature = "tray")]
         if let Some(t) = &tray {
             t.refresh();
         }
     };
-    let lag = args.tui_lag.unwrap_or(if args.out == "stdout" { 0.0 } else { 60.0 }) / 1000.0;
+    let mut lag = tui_lag(&cfg);
     let start = Instant::now();
     let secs = |t: Instant| t.duration_since(start).as_secs_f64();
-    let mut tui = args.tui.then(|| {
+    let mut tui = cli.tui.then(|| {
         let src_name = match &src {
             Src::Sim(_) => "simulation".to_string(),
             Src::Live(s) => format!("iface {}", s.iface.as_deref().unwrap_or("None")),
         };
-        let mode = if args.machine { "machine" } else { "stream" };
-        tui::Tui::new(format!("cpu-mode {mode} · {src_name} · {sr} Hz, block {n}"), 0.0)
+        tui::Tui::new(format!("{src_name} · {sr} Hz, block {n}"), 0.0)
     });
 
     let (mut last_dbg, mut last_cpu, mut self_pct) = (0.0, sys::process_time(), 0.0);
@@ -377,9 +425,13 @@ fn main() {
     let mut m = Metrics::default();
     let block_dt = n as f64 / sr as f64;
     let mut prof = [0.0f64; 3]; // main-thread seconds in poll / render / write since the last debug line
-    let mut threads = args.debug.then(sys::ThreadCpu::new);
+    let mut threads = cli.debug.then(sys::ThreadCpu::new);
     let mut blocks = 0u32;
     loop {
+        if sys::take_reload() {
+            conf.reload(&mut cfg, &mut eng);
+            lag = tui_lag(&cfg);
+        }
         if sys::stopped() || sys::paused() {
             // Fade out over one more block and let it play out, then close the output, so the
             // sound card can suspend while paused.
@@ -400,20 +452,24 @@ fn main() {
             eprintln!("ambient-cpu: paused");
             while sys::paused() && !sys::stopped() {
                 std::thread::park_timeout(Duration::from_millis(500)); // woken by the tray at once
+                if sys::take_reload() {
+                    conf.reload(&mut cfg, &mut eng);
+                    lag = tui_lag(&cfg);
+                }
             }
             if sys::stopped() {
                 break;
             }
             // Resume: fresh counters (the pause must not sound like one burst), reopen, fade in.
             src.reset();
-            out = Some(open_output(&args, sr, n));
+            out = Some(open_output(&cfg, sr, n));
             eng.set_fade(0.0);
             eng.fade_to(1.0);
             (t0, written) = (secs(Instant::now()), 0);
             refresh_tray();
             continue;
         }
-        let clock = || if args.debug { sys::thread_time() } else { 0.0 };
+        let clock = || if cli.debug { sys::thread_time() } else { 0.0 };
         let ta = clock();
         src.poll(block_dt, &mut m);
         let tb = clock();
@@ -453,7 +509,7 @@ fn main() {
         let reset = tick;
         if let Some(t) = &mut tui {
             t.draw(now, self_pct);
-        } else if args.debug && tick {
+        } else if cli.debug && tick {
             let us = |t: f64| t / blocks.max(1) as f64 * 1e6;
             let sources = match &mut src {
                 Src::Live(s) => s.take_profile().map(|p| {
