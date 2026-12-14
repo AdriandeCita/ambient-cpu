@@ -242,10 +242,6 @@ dist/ambient-cpu --out stdout | pacat --format=s16le --rate=48000 --channels=2
   `config.example.toml`: every config key with its default.
 - `SPEC.md`: the design document and source of truth for every mapping and constant, plus
   performance measurements and the roadmap.
-- `prototype/ambient-cpu.py`: the original single-file Python prototype, kept as a reference:
-  `python3 prototype/ambient-cpu.py`, needs `numpy` and `scipy` (`prototype/requirements.txt`).
-  Same sound, options and config file, without ALSA, the tray or netlink (it reads procfs/sysfs and plays
-  through a player program).
 
 Not goals: threshold alerting, per-process attribution, eBPF, multi-host monitoring.
 

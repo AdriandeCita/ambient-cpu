@@ -27,7 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   vim \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Project toolchain: the ambient-cpu prototype needs numpy and scipy.
+# numpy and scipy for analysing rendered WAVs (levels, spectra).
 RUN apt-get update && apt-get install -y --no-install-recommends \
   python3 \
   python3-numpy \

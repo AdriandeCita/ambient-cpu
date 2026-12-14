@@ -1,5 +1,5 @@
-//! ambient-cpu - ambient sonification of CPU and network activity (Rust port of
-//! prototype/ambient-cpu.py; SPEC.md is the source of truth for every mapping and constant).
+//! ambient-cpu - ambient sonification of CPU and network activity
+//! (SPEC.md is the source of truth for every mapping and constant).
 
 mod alsa;
 mod config;

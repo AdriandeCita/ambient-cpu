@@ -26,7 +26,7 @@ impl LinkEvent {
     }
 }
 
-/// The metrics dict of the prototype, as a struct.
+/// One poll's metrics (the metrics dict contract of SPEC §5).
 #[derive(Clone, Default, Debug)]
 pub struct Metrics {
     pub cpu: f64,

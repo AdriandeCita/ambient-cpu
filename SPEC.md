@@ -4,9 +4,9 @@ Ambient sonification of Linux system activity. You hear CPU and network load as 
 soundscape instead of watching graphs. Most of the time you stop noticing it; you notice when it
 changes.
 
-Status: the Rust implementation (`Cargo.toml`, `src/`) is the main one; see §7. The Python
-prototype (`prototype/ambient-cpu.py`) is kept at parity in sound (same mappings, constants, CLI,
-config file and TUI) for A/B comparison; ALSA output, netlink, the tray and the systemd unit are Rust only.
+Status: implemented in Rust (`Cargo.toml`, `src/`); see §7. An earlier single-file Python
+prototype was removed from the repository (it remains in git history); measurements below that
+mention it are kept for reference.
 
 ---
 
@@ -63,10 +63,10 @@ backwards (reset, or interface re-created) produces a delta of 0.
 | Per-core load | `/proc/stat` `cpuN` lines | If the core count changes (hotplug), the per-core reading is skipped for that sample |
 | Context switches/s | `/proc/stat` `ctxt` | System-wide health signal |
 | Main interface | `/proc/net/route` | Default route (destination `00000000`, RTF_UP flag, lowest metric). Falls back to the first interface with `/sys/class/net/X/device`. Re-checked every 5 s unless `--iface` is given |
-| rx/tx bytes and packets | Netlink `RTM_GETSTATS` (`IFLA_STATS_LINK_64`, by ifindex); `/proc/net/dev` in the prototype and with `--no-netlink` | Main interface only. One binary request/reply per block, no text parsing |
+| rx/tx bytes and packets | Netlink `RTM_GETSTATS` (`IFLA_STATS_LINK_64`, by ifindex); `/proc/net/dev` with `--no-netlink` | Main interface only. One binary request/reply per block, no text parsing |
 | New TCP connections | `/proc/net/snmp` `Tcp: ActiveOpens + PassiveOpens` | **System-wide** (whole network namespace), not per interface |
 | TCP retransmits | `/proc/net/snmp` `Tcp: RetransSegs` | System-wide |
-| Link state | Netlink `RTMGRP_LINK` notifications (up = `IFF_UP` and `IFF_LOWER_UP`), collected every 4th block (≤ ~170 ms late); an `RTM_GETLINK` dump at start, on resume and when the socket overflows (`ENOBUFS`). Prototype and `--no-netlink`: `/sys/class/net/<if>/carrier` scanned every 0.25 s | **All interfaces except `lo`**, virtual ones included (VPN, Docker `veth*`/`docker0`/`br-*`, bridges). Admin-down, no carrier or (sysfs) a read error = down; an interface appearing while up = up, vanishing while up = down. Each transition is one event; several at once go out one per poll |
+| Link state | Netlink `RTMGRP_LINK` notifications (up = `IFF_UP` and `IFF_LOWER_UP`), collected every 4th block (≤ ~170 ms late); an `RTM_GETLINK` dump at start, on resume and when the socket overflows (`ENOBUFS`). `--no-netlink`: `/sys/class/net/<if>/carrier` scanned every 0.25 s | **All interfaces except `lo`**, virtual ones included (VPN, Docker `veth*`/`docker0`/`br-*`, bridges). Admin-down, no carrier or (sysfs) a read error = down; an interface appearing while up = up, vanishing while up = down. Each transition is one event; several at once go out one per poll |
 
 **Known caveats**
 - **Network namespaces:** `/proc/net/*` and netlink only show the namespace of the reading
@@ -192,8 +192,7 @@ silent one isn't computed. Per direction:
   quieter than the hiss's. Measured (`--simulate`, `--solo net`): 1–3 dB below the hiss in RMS,
   because tones in this band stand out more than noise (download −23 vs −21.8 dBFS, upload
   −29 vs −26.4); ~90% of the rx energy is in 1.1–2.4 kHz and ~90% of the tx energy in 2.4–4 kHz
-  (the hiss: 59% / 47%, with 40% of the upload above 4 kHz). Same CPU cost as the hiss in Rust;
-  cheaper in the prototype (its band-pass is designed once, not every block).
+  (the hiss: 59% / 47%, with 40% of the upload above 4 kHz). Same CPU cost as the hiss.
 
 ### 4.5 Master
 
@@ -222,17 +221,17 @@ LiveSource / SimSource ──poll()──► metrics dict ──► Engine.rende
   48 kHz, about 43 ms). Gains are ramped linearly across each block to avoid zipper noise.
   Filters keep their state across blocks while their coefficients move (`StateFilter`).
 - **Events** (`OneShots`): an accumulating buffer, so sounds can cross block boundaries.
-- **Output:** `--out auto` (Rust) first writes natively to the ALSA device `--device` (default
+- **Output:** `--out auto` first writes natively to the ALSA device `--device` (default
   `default`, which PipeWire and PulseAudio desktops route to their server). The buffer is
   max(200 ms, 4.4 blocks): ALSA splits it into four periods, so a period holds at least one block
   and there is about one wakeup per block. Blocking writes pace the loop; underruns and suspend
   are recovered. If ALSA can't be opened, it falls back to piping raw PCM to `pacat` (works with
-  PipeWire via pipewire-pulse), then `aplay`, then `pw-cat --raw`, which is all the prototype does.
+  PipeWire via pipewire-pulse), then `aplay`, then `pw-cat --raw`.
   Also `--out stdout`, or `--render file.wav`. The player pipe buffer is shrunk to 16 KB
   (`F_SETPIPE_SZ`), and the loop paces itself to at most ~200 ms ahead of real time.
 - **Metrics dict contract:** `cpu, cores, ctxt, rx_bps, tx_bps, rx_pps, tx_pps, conns, retrans,
   link_event ('up'|'down'|None), link_iface (interface of the link event, or None), iface`. Event fields are deltas since the previous poll.
-- **Tray and pause** (Rust): a StatusNotifierItem tray icon (D-Bus, via `ksni`) shows the
+- **Tray and pause**: a StatusNotifierItem tray icon (D-Bus, via `ksni`) shows the
   radiation trefoil ☢ (U+2622), drawn from geometry so it needs no font: black on yellow while
   playing, grey while paused. The menu has Pause/Resume, Reload config (same as `SIGHUP`, see
   "Configuration") and Exit, and left-click opens it too.
@@ -257,12 +256,11 @@ LiveSource / SimSource ──poll()──► metrics dict ──► Engine.rende
   network event kind has its own `OneShots` buffer for this. Sync: every block's snapshot is
   queued with the time it reaches the speaker (`t0 + samples_written / sr + lag`), and the
   newest due snapshot is drawn. `lag` defaults to 60 ms for ALSA or a player and 0 for `--out stdout`.
-  In the prototype it costs about 0.2 ms per block (~0.5% of a core). It cannot be combined with
-  `--render`.
-- **Rust implementation:** same structure, with `Metrics` (a struct) in place of the dict, and `link_event` as
+  It cannot be combined with `--render`.
+- **Rust implementation:** the metrics dict is the `Metrics` struct, with `link_event` as
   `Option<LinkEvent>`. The procfs files stay open and are re-read with `pread` at offset 0,
   reopened on error. `--debug` additionally prints poll / render / write time per block
-  (Rust: poll split into `/proc/stat`, route, links, interface counters and `/proc/net/snmp`).
+  (poll split into `/proc/stat`, route, links, interface counters and `/proc/net/snmp`).
 - **Simulation:** `--simulate` runs a scripted 60 s scenario (idle and browsing → CPU ramp and
   download → full load with retransmits → single pinned core and upload → connection storm →
   link down and up). Use it for tuning without loading the machine, and for regression renders.
@@ -273,9 +271,7 @@ Settings come from the defaults, then the config file, then the command line: an
 the command line always wins, also after a reload. The file is
 `$XDG_CONFIG_HOME/ambient-cpu/config.toml` (else `~/.config/ambient-cpu/config.toml`), read if
 present; `--config FILE` names another one, which must exist, and `--no-config` skips it.
-`config.example.toml` lists every key. Both implementations read the same file; the Rust-only
-keys (`netlink`, `tray`, `device`, `out = "alsa"`) are accepted and ignored by the prototype
-(`alsa` falls back to `auto`).
+`config.example.toml` lists every key.
 
 | Key | Type | CLI | Applies |
 |---|---|---|---|
@@ -284,10 +280,10 @@ keys (`netlink`, `tray`, `device`, `out = "alsa"`) are accepted and ignored by t
 | `ctxt-mode` | `"wood"` \| `"geiger"` (the crackle's tick sound, §4.3) | `--ctxt-mode` | at once |
 | `iface` | string | `--iface` | restart |
 | `net`, `ctxt` | bool | `--no-net`, `--no-ctxt` | restart |
-| `netlink`, `tray` | bool (Rust only) | `--no-netlink`, `--no-tray` | restart |
+| `netlink`, `tray` | bool | `--no-netlink`, `--no-tray` | restart |
 | `rate`, `block` | integer (≥ 8000, > 0) | `--rate`, `--block` | restart |
 | `out` | `"auto"`, `"alsa"`, `"pacat"`, `"aplay"`, `"pw-cat"`, `"stdout"` | `--out` | restart |
-| `device` | string (Rust only) | `--device` | restart |
+| `device` | string | `--device` | restart |
 | `volume` | number, dB | `--volume` | at once |
 | `tui-lag` | number ≥ 0, ms | `--tui-lag` | at once |
 | `mute`, `solo` | array of channel or group names | `--mute`, `--solo` (comma-separated; `''` clears) | at once |
@@ -317,11 +313,10 @@ keys (`netlink`, `tray`, `device`, `out = "alsa"`) are accepted and ignored by t
   one is reported as `FILE:LINE: key: message`, and at startup ambient-cpu exits with status 2.
   Command-line-only options (`simulate`, `render`, ...) and the `no-*` / `ctxt-lo` spellings are
   rejected with a hint to the config-file form.
-- **Format** (Rust parses it by hand, without crates): a TOML subset. Top-level `key = value`
+- **Format** (parsed by hand, without crates): a TOML subset. Top-level `key = value`
   lines, `[gain]` and `[range]` tables, bare keys, `#` comments, basic and literal single-line
   strings, integers, floats (`6e7`, `1_000`), booleans and arrays (which may span lines). Inline
-  tables, dotted and quoted keys, multi-line strings, dates and arrays of tables are errors. The
-  prototype uses Python's `tomllib` (full TOML) with the same schema checks and messages.
+  tables, dotted and quoted keys, multi-line strings, dates and arrays of tables are errors.
 - At startup, the file in use, the three modes and any non-default mix (`volume -3 dB; solo fan;
   gain tx -6 dB`) are logged.
 
@@ -333,15 +328,15 @@ keys (`netlink`, `tray`, `device`, `out = "alsa"`) are accepted and ignored by t
 --iface IF   --no-net   --no-ctxt
 --mute LIST  --solo LIST    --gain CH=DB
 --ctxt-lo N  --ctxt-hi N    --volume dB  --rate Hz  --block N
---out auto|alsa|pacat|aplay|pw-cat|stdout   --device NAME     (alsa and --device: Rust only)
+--out auto|alsa|pacat|aplay|pw-cat|stdout   --device NAME
 --simulate  --render WAV  --duration S  --debug
 --tui  --tui-lag MS
---no-tray  --no-netlink                                        (Rust only)
+--no-tray  --no-netlink
 ```
 
 ## 6. Performance budget
 
-| | Target | Prototype | Rust |
+| | Target | Python prototype (removed) | Rust |
 |---|---|---|---|
 | CPU, % of one core | < 0.5% | ~2.5–3% on a fast desktop; 7.6–13.8% on the laptop below | ~0.9% on the laptop below; ~1.4% on a desktop, PipeWire's ALSA plugin thread included |
 | RSS | < 10 MB | ~100 MB (mostly numpy/scipy) | ~5 MB (~3.5 MB without the tray) |
@@ -387,12 +382,12 @@ binary and +1.3 MB RSS. `cargo build --release --no-default-features` gives a de
 `dist/ambient-cpu` in Docker (`Dockerfile`: Rust on Debian bookworm, so hosts need glibc ≥ 2.35;
 BuildKit cache mounts for the registry and `target/`; a `scratch` stage exports only the binary),
 so building needs no host toolchain. `make test` runs `cargo test` there; `make native` builds with
-a local toolchain; `make install` installs the binary and the systemd user unit. Same CLI as the
-prototype (§5), plus native ALSA output, netlink and the tray. `cargo test` checks the filter
+a local toolchain; `make install` installs the binary and the systemd user unit. CLI and config file:
+§5. `cargo test` checks the filter
 designs against `scipy.signal.butter` and the approximations below.
 
 **Done**
-- Every layer, source, the TUI, `--render`, `--debug`, and output through the same players
+- Every layer, source, the TUI, `--render`, `--debug`, and output through players
   (`pacat` → `aplay` → `pw-cat`, 16 KB pipe) or stdout, with the same pacing.
 - Native ALSA output (§5), preferred by `--out auto`. libasound is loaded at runtime with
   `dlopen`, so building needs no headers or crates, and a machine without it falls back to the
@@ -419,11 +414,11 @@ designs against `scipy.signal.butter` and the approximations below.
   (`Restart=on-failure` after 5 s, `ExecReload` sends `SIGHUP`), installed by `make install` into `~/.local/bin` and
   `~/.config/systemd/user`. A login service can start before the panel, hence the tray's
   wait-for-host behaviour (§5).
-- A/B against the prototype over repeated `--simulate` renders: per-segment RMS within the
+- A/B against the former Python prototype (before its removal) over repeated `--simulate` renders: per-segment RMS within the
   run-to-run spread (CPU layers alone within ~0.5 dB), same <600 Hz energy split (§4.1), rx/tx
   hiss band levels within 0.1 dB. Both are unseeded, so compare statistics, not samples.
 
-**Deliberate numerical differences from the prototype** (inaudible, for CPU cost)
+**Deliberate numerical shortcuts** (inaudible, for CPU cost; the former prototype used numpy/scipy exactly)
 - Noise: splitmix64 RNG; normals are an Irwin–Hall sum of four 16-bit uniforms scaled to unit
   variance (bounded at ±3.46σ) instead of exact Gaussians.
 - Soft limiter: 7/6 Padé approximant of `tanh` for |x| < 4 (< 0.5 LSB of 16-bit output from the
@@ -433,8 +428,7 @@ designs against `scipy.signal.butter` and the approximations below.
 
 **Not done yet**
 - Metric collection on its own thread, with a lock-free hand-off to the audio callback, so audio
-  keeps running when procfs reads stall under heavy load. Today one loop does both, as in the
-  prototype. Low priority: at ~125 µs of reads per 43 ms block, stalls are not a problem in
+  keeps running when procfs reads stall under heavy load. Today one loop does both. Low priority: at ~125 µs of reads per 43 ms block, stalls are not a problem in
   practice, and a second thread would add its own wakeups.
 
 ## 8. Roadmap

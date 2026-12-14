@@ -11,13 +11,13 @@
 # iface = "wlan0"          # network interface; default: the default-route one, re-checked every 5 s
 # net = true               # network layer (false = --no-net)
 # ctxt = true              # context-switch crackle (false = --no-ctxt)
-# netlink = true           # false = read /proc/net/dev and /sys instead (Rust only)
-# tray = true              # tray icon (Rust only)
+# netlink = true           # false = read /proc/net/dev and /sys instead
+# tray = true              # tray icon
 # volume = 0.0             # master gain, dB
 # rate = 48000             # sample rate, Hz
 # block = 2048             # samples per control step
-# out = "auto"             # auto, alsa, pacat, aplay, pw-cat, stdout (alsa: Rust only)
-# device = "default"       # ALSA device (Rust only)
+# out = "auto"             # auto, alsa, pacat, aplay, pw-cat, stdout
+# device = "default"       # ALSA device
 # tui-lag = 60             # ms; default 60, or 0 with out = "stdout"
 
 # Channels: water, fan, blade, cores, crackle, rx, tx, ticks, ping, glitch, sweep.
