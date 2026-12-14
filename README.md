@@ -13,11 +13,11 @@ constant and mapping, is in [SPEC.md](SPEC.md).
 |---|---|---|
 | **CPU** | total load, plus per-core load | a blade tone that spins up with load, plus one soft tone per core. Together the core tones form a chord, so one busy core sounds like a single note and all cores busy sound like a full chord |
 | **CPU bed** (`--cpu-mode`) | total CPU load | under the tones, either **water** (default): a light trickle at idle that deepens into a low, rushing torrent at 100%; or a **fan** whose whoosh spins up with load |
-| **Crackle** | context switches/s | sparse wooden knocks that get denser as the system churns |
-| **rx / tx hiss** | bytes/s received / sent | grainy "data" hiss: download on the left, upload on the right, upload a little higher in pitch |
+| **Crackle** (`--ctxt-mode`) | context switches/s | sparse clicks that get denser as the system churns: a **Geiger** counter's hollow, tube-like clicks (default), or wooden **knocks**, which suit the hiss better |
+| **rx / tx** (`--net-mode`) | bytes/s received / sent | download on the left, upload on the right and higher in pitch. Either a dial-up **modem** (default): warbling two-tone bursts that get faster and denser with traffic, with the modem's "shhh" data roar coming in under heavy traffic; or grainy "data" **hiss** |
 | **Packet ticks** | packets/s | tiny high ticks |
 | **Ping** | new TCP connections | a soft sonar ping |
-| **Glitch** | TCP retransmits | a short stutter, while the data hiss drops back |
+| **Glitch** | TCP retransmits | a short stutter, while rx / tx drop back |
 | **Sweep** | link up / down on any interface (Wi-Fi, Ethernet, VPN, Docker...) | a rising or falling sweep |
 
 Each layer sits in its own frequency band (CPU low, crackle low-mid, network high) so they don't mask
@@ -145,8 +145,8 @@ ctxt = [8000, 400000]
 
 Options on the command line override the file. To re-read it while running, send `SIGHUP`
 (`systemctl --user reload ambient-cpu`, `pkill -HUP ambient-cpu`) or pick **Reload config** in the
-tray menu. CPU mode, mute, solo, gains, ranges and volume change at once, without a click, so
-you can flip `cpu-mode` between `"water"` and `"fan"` to compare; the other keys (interface,
+tray menu. CPU mode, network mode, mute, solo, gains, ranges and volume change at once, without a click, so
+you can flip `cpu-mode` between `"water"` and `"fan"` (or `net-mode` between `"hiss"` and `"modem"`, `ctxt-mode` between `"wood"` and `"geiger"`) to compare; the other keys (interface,
 rate, output, ...) need a restart, and the log says so. A mistake in the file
 is reported with its line number: at start, ambient-cpu exits; on a reload, it keeps the settings
 it has. The format is a subset of TOML (no inline tables or dotted keys; SPEC §5 has the details).
@@ -160,7 +160,8 @@ the groups `cpu`, `net` and `events`.
 ```sh
 dist/ambient-cpu --simulate --tui --solo water                # only the water bed
 dist/ambient-cpu --simulate --tui --cpu-mode fan --solo fan   # only the fan (pick it as the bed first)
-dist/ambient-cpu --simulate --tui --solo net,ping             # rx and tx hiss, plus pings
+dist/ambient-cpu --simulate --tui --solo net,ping             # rx and tx, plus pings
+dist/ambient-cpu --simulate --tui --net-mode hiss --ctxt-mode wood   # the earlier set: data hiss, wooden knocks
 dist/ambient-cpu --simulate --tui --mute events               # everything but the event sounds
 dist/ambient-cpu --simulate --render blade.wav --solo blade   # one channel to a file
 dist/ambient-cpu --gain ticks=-6                              # one channel quieter
@@ -177,6 +178,8 @@ config file and reload to switch channels while you listen.
 | `--mute LIST`, `--solo LIST` | | silence these channels, or play only these (comma-separated names or groups, see above) |
 | `--gain CH=DB` | | level offset for one channel, e.g. `--gain water=-3`; repeatable |
 | `--cpu-mode water\|fan` | `water` | noise bed under the CPU tones; a reload can switch it while running |
+| `--net-mode modem\|hiss` | `modem` | rx/tx sound: data hiss or dial-up modem; a reload can switch it while running |
+| `--ctxt-mode geiger\|wood` | `geiger` | crackle sound: wooden knocks or Geiger clicks; a reload can switch it while running |
 | `--iface IF` | default-route interface | network interface to listen to (otherwise re-detected every 5 s) |
 | `--no-net`, `--no-ctxt` | | turn off the network layer / the crackle |
 | `--no-netlink` | | read interface counters and link state from procfs/sysfs instead of netlink |

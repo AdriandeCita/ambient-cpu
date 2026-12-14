@@ -35,6 +35,8 @@ usage: ambient-cpu [options]
                               options given here override it; SIGHUP or the tray reloads it
   --no-config                 ignore the config file
   --cpu-mode water|fan        noise under the CPU blade and core tones: water (default) or fan
+  --net-mode modem|hiss       rx/tx sound: dial-up modem warble (default) or bit-crushed data hiss
+  --ctxt-mode geiger|wood     context-switch crackle: Geiger-counter clicks (default) or wooden knocks
   --iface IF                  network interface (default: default-route one, re-checked every 5 s)
   --no-net, --no-ctxt         turn off the network layer / the context-switch crackle
   --no-netlink                read interfaces from /proc/net/dev and /sys carrier files, not netlink
@@ -101,6 +103,14 @@ fn parse_cli(s: &mut Settings) -> Cli {
             "--cpu-mode" => match config::cpu_mode(&val("--cpu-mode")) {
                 Ok(b) => s.bed = b,
                 Err(e) => die(&format!("--cpu-mode: {e}")),
+            },
+            "--net-mode" => match config::net_mode(&val("--net-mode")) {
+                Ok(m) => s.net_mode = m,
+                Err(e) => die(&format!("--net-mode: {e}")),
+            },
+            "--ctxt-mode" => match config::ctxt_mode(&val("--ctxt-mode")) {
+                Ok(m) => s.ctxt_mode = m,
+                Err(e) => die(&format!("--ctxt-mode: {e}")),
             },
             "--iface" => s.iface = Some(val("--iface")),
             "--no-net" => s.net = false,
@@ -174,7 +184,7 @@ impl ConfigFile {
                     _ => "no config file, defaults".into(),
                 };
                 let mix = running.mix_summary().unwrap_or_else(|| "all channels on".into());
-                eprintln!("ambient-cpu: reloaded config ({what}): cpu-mode {}; {mix}", running.bed.name());
+                eprintln!("ambient-cpu: reloaded config ({what}): {}; {mix}", running.modes());
                 if !later.is_empty() {
                     eprintln!("ambient-cpu: changed {} (apply after a restart)", later.join(", "));
                 }
@@ -361,8 +371,8 @@ fn main() {
         eprintln!("ambient-cpu: config {}", conf.path.as_ref().unwrap().display());
     }
     match cfg.mix_summary() {
-        Some(mix) => eprintln!("ambient-cpu: cpu-mode {}; mix: {mix}", cfg.bed.name()),
-        None => eprintln!("ambient-cpu: cpu-mode {}", cfg.bed.name()),
+        Some(mix) => eprintln!("ambient-cpu: {}; mix: {mix}", cfg.modes()),
+        None => eprintln!("ambient-cpu: {}", cfg.modes()),
     }
     if cli.tui && cli.render.is_some() {
         die("--tui needs realtime output; it cannot be used with --render");

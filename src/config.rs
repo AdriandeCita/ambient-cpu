@@ -9,13 +9,15 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::layers::{Bed, Ch, Mix, Ranges, NCH};
+use crate::layers::{Bed, Ch, CtxtMode, Mix, NetMode, Ranges, NCH};
 
 // --------------------------------------------------------------------------- settings
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub bed: Bed, // cpu-mode
+    pub net_mode: NetMode,
+    pub ctxt_mode: CtxtMode,
     pub iface: Option<String>,
     pub net: bool,
     pub ctxt: bool,
@@ -37,6 +39,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             bed: Bed::Water,
+            net_mode: NetMode::Modem,
+            ctxt_mode: CtxtMode::Geiger,
             iface: None,
             net: true,
             ctxt: true,
@@ -68,13 +72,31 @@ pub fn cpu_mode(v: &str) -> Result<Bed, String> {
     }
 }
 
+/// `net-mode` value, for the config file and `--net-mode`.
+pub fn net_mode(v: &str) -> Result<NetMode, String> {
+    match v {
+        "hiss" => Ok(NetMode::Hiss),
+        "modem" => Ok(NetMode::Modem),
+        _ => Err(format!("expected \"hiss\" or \"modem\", got \"{v}\"")),
+    }
+}
+
+/// `ctxt-mode` value, for the config file and `--ctxt-mode`.
+pub fn ctxt_mode(v: &str) -> Result<CtxtMode, String> {
+    match v {
+        "wood" => Ok(CtxtMode::Wood),
+        "geiger" => Ok(CtxtMode::Geiger),
+        _ => Err(format!("expected \"wood\" or \"geiger\", got \"{v}\"")),
+    }
+}
+
 pub const OUTS: [&str; 6] = ["auto", "alsa", "pacat", "aplay", "pw-cat", "stdout"];
 
 /// Command-line options that have no place in the config file.
 const CLI_ONLY: [&str; 9] = ["config", "no-config", "simulate", "render", "duration", "debug", "tui", "help", "h"];
 
 impl Settings {
-    /// Channel gains (mute, solo and dB offsets), cpu-mode, ranges and volume, as the engine uses them.
+    /// Channel gains (mute, solo and dB offsets), cpu-mode, net-mode, ctxt-mode, ranges and volume, as the engine uses them.
     pub fn mix(&self) -> Mix {
         let names = |v: &[String]| -> Vec<Ch> { v.iter().flat_map(|s| Ch::expand(s).unwrap_or_default()).collect() };
         let (muted, solo) = (names(&self.mute), names(&self.solo));
@@ -83,7 +105,7 @@ impl Settings {
             let on = !muted.contains(&c) && (solo.is_empty() || solo.contains(&c));
             gain[c as usize] = if on { 10f64.powf(self.gain[c as usize] / 20.0) } else { 0.0 };
         }
-        Mix { gain, volume_db: self.volume, ranges: self.ranges, bed: self.bed }
+        Mix { gain, volume_db: self.volume, ranges: self.ranges, bed: self.bed, net_mode: self.net_mode, ctxt_mode: self.ctxt_mode }
     }
 
     /// Checks across keys, once the file and the command line are both applied.
@@ -126,12 +148,19 @@ impl Settings {
     /// Take over what a reload can change while running; the rest stays as started.
     pub fn take_live(&mut self, new: Settings) {
         self.bed = new.bed;
+        self.net_mode = new.net_mode;
+        self.ctxt_mode = new.ctxt_mode;
         self.volume = new.volume;
         self.tui_lag = new.tui_lag;
         self.mute = new.mute;
         self.solo = new.solo;
         self.gain = new.gain;
         self.ranges = new.ranges;
+    }
+
+    /// "cpu-mode water; net-mode hiss; ctxt-mode wood", for the log.
+    pub fn modes(&self) -> String {
+        format!("cpu-mode {}; net-mode {}; ctxt-mode {}", self.bed.name(), self.net_mode.name(), self.ctxt_mode.name())
     }
 
     /// Short summary of what is not at its default sound, for the log ("solo fan; gain tx -6 dB").
@@ -263,6 +292,8 @@ fn apply_key(s: &mut Settings, table: &str, key: &str, v: &Value) -> Result<(), 
         "cpu-mode" => {
             s.bed = cpu_mode(v.str()?)?
         }
+        "net-mode" => s.net_mode = net_mode(v.str()?)?,
+        "ctxt-mode" => s.ctxt_mode = ctxt_mode(v.str()?)?,
         "iface" => {
             let i = v.str()?;
             if i.is_empty() {
@@ -648,14 +679,14 @@ mod tests {
 
     #[test]
     fn parses_the_subset() {
-        let text = "# comment\nvolume = -6.5 # trailing\nrate = 44_100\ncpu-mode = \"fan\"\niface = 'wl\\an0'\n\
+        let text = "# comment\nvolume = -6.5 # trailing\nrate = 44_100\ncpu-mode = \"fan\"\nnet-mode = \"hiss\"\nctxt-mode = \"wood\"\niface = 'wl\\an0'\n\
                     net = false\nmute = [\n  \"glitch\", # one\n  \"events\",\n]\n\n[gain]\nfan = -3\ntx = 2.5e0\n\
                     [range]\nctxt = [1e3, 2e5]\n";
         let mut s = Settings::default();
         apply_text(text, &mut s).unwrap();
         assert_eq!(s.volume, -6.5);
         assert_eq!(s.rate, 44100);
-        assert!(s.bed == Bed::Fan && !s.net);
+        assert!(s.bed == Bed::Fan && s.net_mode == NetMode::Hiss && s.ctxt_mode == CtxtMode::Wood && !s.net);
         assert_eq!(s.iface.as_deref(), Some("wl\\an0"));
         assert_eq!(s.mute, ["glitch", "events"]);
         assert_eq!(s.gain[Ch::Fan as usize], -3.0);
@@ -677,6 +708,8 @@ mod tests {
         assert_eq!(err("[ranges]"), "1: unknown table [ranges] (tables: [gain], [range])");
         assert_eq!(err("cpu-mode = machine"), "1: invalid value 'machine' (strings need quotes)");
         assert_eq!(err("cpu-mode = \"stream\""), "1: cpu-mode: expected \"water\" or \"fan\", got \"stream\" (the core tones now always play; \"stream\" became \"water\", \"machine\" became \"fan\")");
+        assert_eq!(err("net-mode = \"dialup\""), "1: net-mode: expected \"hiss\" or \"modem\", got \"dialup\"");
+        assert_eq!(err("ctxt-mode = \"geiger counter\""), "1: ctxt-mode: expected \"wood\" or \"geiger\", got \"geiger counter\"");
         assert_eq!(err("a = 1 b = 2"), "1: unexpected 'b' after the value (one key = value per line)");
         assert_eq!(err("x = {a = 1}"), "1: inline tables are not supported");
         assert_eq!(err("a.b = 1"), "1: dotted keys are not supported");

@@ -68,7 +68,7 @@ impl Engine {
         rows
     }
 
-    /// New channel gains, cpu-mode, ranges and volume (config reload). Gains ramp over the next block.
+    /// New channel gains, cpu-mode, net-mode, ctxt-mode, ranges and volume (config reload). Gains ramp over the next block.
     pub fn set_mix(&mut self, mix: Mix) {
         self.master_to = db(mix.volume_db);
         self.mix = mix;

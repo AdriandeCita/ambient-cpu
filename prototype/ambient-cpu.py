@@ -7,9 +7,11 @@ Layers
             tuned to a harmonic-series chord, over a noise bed (--cpu-mode):
     water   brown noise: a trickle at idle that deepens into a rushing torrent (default)
     fan     fan noise whose low-pass opens up with load
-  Crackle    sparse wooden knocks driven by context switches/s (/proc/stat ctxt).
+  Crackle    sparse Geiger-counter clicks driven by context switches/s (/proc/stat ctxt), or
+             with --ctxt-mode wood wooden knocks
   Network    one "main" interface (default route, or --iface):
-             rx/tx bytes/s -> bit-crushed data hiss (rx left, tx right)
+             rx/tx bytes/s -> dial-up modem warble (rx left, tx right): FSK bursts, a QAM data
+                              roar under heavy traffic; or with --net-mode hiss bit-crushed data hiss
              packets/s     -> tiny high ticks
              new TCP conns -> sonar ping
              retransmits   -> glitch stutter
@@ -151,6 +153,24 @@ def make_knock(sr, f, length_ms, decay_ms):
     tau = decay_ms / 1000
     w = np.sin(2 * np.pi * f * t) * np.exp(-t / tau) + 0.18 * np.sin(2 * np.pi * 2.76 * f * t) * np.exp(-t / (0.4 * tau))
     w *= np.minimum(1, t / 0.0005)
+    return w / np.max(np.abs(w))
+
+
+def make_geiger(sr, f):
+    """Geiger-counter click, 30 ms, peak-normalized, shaped after a recorded counter but lower and
+    softer: a hollow strike (f and its 3rd harmonic, like a closed pipe; τ 1.2 / 0.6 ms) with a
+    soft snap (noise, τ 0.1 ms, one-pole low-pass at 3 kHz), a body ringing on at f (τ 12 ms),
+    and the tube's echoes of strike + snap (low-passed at 2.5 kHz) at 3.5, 11.5 and 19.5 ms."""
+    t = np.arange(int(sr * 0.03)) / sr
+    lp = lambda x, fc: lfilter([a := 1 - math.exp(-2 * math.pi * fc / sr)], [1, a - 1], x)
+    ph = 2 * np.pi * f * t
+    snap = lp(RNG.standard_normal(len(t)) * np.exp(-t / 0.0001), 3000)
+    dry = np.sin(ph) * np.exp(-t / 0.0012) + 0.8 * np.sin(3 * ph) * np.exp(-t / 0.0006) + 0.3 * snap
+    echo = lp(dry, 2500)
+    w = dry + 0.16 * np.sin(ph) * np.exp(-t / 0.012)
+    for d, g in ((0.0035, 0.3), (0.0115, 0.22), (0.0195, 0.12)):
+        k = int(d * sr)
+        w[k:] += g * echo[:len(t) - k]
     return w / np.max(np.abs(w))
 
 
@@ -304,22 +324,36 @@ class Cpu:
                 ("cores", "cpu", "cpu core voices", self.lv_cores, tones, f"cores {spark}")]
 
 
+# Geiger clicks (SPEC §4.3, ctxt-mode "geiger"): speaker ring Hz, level dB, pan range.
+GEIGER_F = (750, 850)
+GEIGER_DB = -33  # ~3 dB under the knocks in RMS at the same density
+GEIGER_PAN = (0.4, 0.6)  # one device, not knocks all around
+
+
 class Crackle:
-    """Wooden knocks; density follows context switches/s on a log scale."""
+    """Wooden knocks or Geiger clicks (ctxt-mode); density follows context switches/s on a log scale."""
 
     def __init__(self, sr):
         self.sr = sr
         self.clicks = [make_knock(sr, 480 * (880 / 480) ** RNG.uniform(), 40, 9) for _ in range(10)]
+        self.geiger = [make_geiger(sr, RNG.uniform(*GEIGER_F)) for _ in range(10)]
+        self.mode = "wood"  # for the TUI
         self.shots = OneShots()
         self.level = self.ctxt = self.density = 0.0  # for the TUI
 
     def render(self, n, ctxt_rate, mix):
         x = logmap(ctxt_rate, *mix.ranges["ctxt"])
         density = 0.3 * 200 ** x  # 0.3/s at the low end ... 60/s at the high end
-        self.ctxt, self.density = ctxt_rate, density
+        self.ctxt, self.density, self.mode = ctxt_rate, density, mix.ctxt_mode
+        geiger = self.mode == "geiger"
         for _ in range(RNG.poisson(density * n / self.sr)):
-            c = self.clicks[RNG.integers(len(self.clicks))] * db(-35) * RNG.uniform(0.4, 1.0) * mix.g("crackle")
-            p, off = RNG.uniform(0.15, 0.85), int(RNG.integers(n))
+            bank = self.geiger if geiger else self.clicks
+            c = bank[RNG.integers(len(bank))]
+            if geiger:
+                c, p = c * db(GEIGER_DB) * RNG.uniform(0.85, 1.0), RNG.uniform(*GEIGER_PAN)
+            else:
+                c, p = c * db(-35) * RNG.uniform(0.4, 1.0), RNG.uniform(0.15, 0.85)
+            c, off = c * mix.g("crackle"), int(RNG.integers(n))
             if mix.g("crackle") > 0:
                 self.shots.add(pan(c, p), off)
         out = self.shots.take(n)
@@ -327,11 +361,89 @@ class Crackle:
         return out
 
     def channels(self):
-        return [("crackle", "ctxt", "ctxt crackle", self.level, [(480, 880, 1.0), (1325, 2430, 0.18)],
+        label, bands = (("ctxt geiger", [(*GEIGER_F, 1.0), (3 * GEIGER_F[0], 3 * GEIGER_F[1], 0.3)]) if self.mode == "geiger"
+                        else ("ctxt crackle", [(480, 880, 1.0), (1325, 2430, 0.18)]))
+        return [("crackle", "ctxt", label, self.level, bands,
                  f"{self.ctxt / 1e3:7.1f}k ctxt/s → {self.density:4.1f} clicks/s")]
 
 
 # --------------------------------------------------------------------------- network layer
+
+# Modem constants (SPEC §4.4, net-mode "modem"): per direction mark / space Hz (FSK), QAM
+# carrier Hz and band-pass Hz. rx is V.21's answer channel; tx sits higher, clear of the rx band.
+MODEM = {"rx": (1650, 1850, 1750, (1300, 2300)), "tx": (2950, 3350, 3150, (2550, 3800))}
+MODEM_BAUD = (150, 600)  # FSK bits/s, explerp with level
+MODEM_QAM_BAUD = 600     # 16-QAM symbols/s
+MODEM_DB = (-41, -18)    # 3 dB over the hiss curve: the raw signal is 4-5 dB quieter, so 1-3 dB under it
+
+
+def segments(n, until, period, k):
+    """Lengths of the k+1 runs in a block of n samples: what is left of the current symbol, then k
+    new symbols of `period` samples, the last one cut at the block end. Returns (lengths, until)."""
+    lens = np.full(k + 1, period)
+    lens[0] = min(until, n)
+    cut = int(lens.sum()) - n
+    lens[-1] -= cut
+    return lens, (until - n if k == 0 else cut)
+
+
+class Modem:
+    """Dial-up modem voice for one direction (net-mode "modem"). Bursts of async serial frames
+    (start bit, 8 random data bits, stop bit) as continuous-phase FSK, mark below space like
+    V.21; frames are on with probability lerp(0.2, 0.97, level) and the baud rate rises with level.
+    From level 0.4 up, a 16-QAM "scrambled data" carrier fades in under the warble, like the end
+    of a handshake. Gated with a 3 ms envelope (no clicks) and band-passed around the channel."""
+
+    def __init__(self, sr, mark, space, carrier, band):
+        self.sr, self.mark, self.space, self.carrier, self.band = sr, mark, space, carrier, band
+        self.bp = butter(2, (band[0] / (sr / 2), band[1] / (sr / 2)), btype="bandpass")  # fixed band
+        self.bp_zi = np.zeros(4)
+        self.until, self.pos, self.bit, self.on = 0, 9, True, False  # bit: True = mark
+        self.sym_until, self.sym = 0, 0j
+        self.ph = self.cph = 0.0
+        self.a = 1 - math.exp(-1 / (0.003 * sr))  # gate envelope, one pole
+        self.zi = np.zeros(1)
+        self.baud, self.q = MODEM_BAUD[0], 0.0  # for the TUI
+
+    def render(self, n, lvl):
+        sr = self.sr
+        self.baud = explerp(*MODEM_BAUD, lvl)
+        period = max(1, round(sr / self.baud))
+        # FSK bits and frame gate
+        k = max(0, -(-(n - self.until) // period))
+        pos = (self.pos + 1 + np.arange(k)) % 10
+        starts = pos == 0
+        on = np.concatenate(([self.on], RNG.random(int(starts.sum())) < lerp(0.2, 0.97, lvl)))[np.cumsum(starts)]
+        bits = RNG.random(k) < 0.5
+        bits[pos == 0], bits[pos == 9] = False, True  # start bit = space, stop bit = mark
+        lens, self.until = segments(n, self.until, period, k)
+        bit = np.repeat(np.concatenate(([self.bit], bits)), lens)
+        gate = np.repeat(np.concatenate(([self.on], on)), lens).astype(float)
+        if k:
+            self.pos, self.bit, self.on = int(pos[-1]), bool(bits[-1]), bool(on[-1])
+        ph = self.ph + np.cumsum(np.where(bit, self.mark, self.space) * (2 * math.pi / sr))
+        self.ph = float(ph[-1]) % (2 * math.pi)
+        x = np.sin(ph)
+        # 16-QAM data carrier
+        self.q = q = 0.5 * min(1.0, max(0.0, (lvl - 0.4) / 0.6))  # QAM's share of the power
+        if q > 0:
+            qp = max(1, round(sr / MODEM_QAM_BAUD))
+            kq = max(0, -(-(n - self.sym_until) // qp))
+            syms = RNG.choice((-3, -1, 1, 3), kq) + 1j * RNG.choice((-3, -1, 1, 3), kq)
+            lens, self.sym_until = segments(n, self.sym_until, qp, kq)
+            sym = np.repeat(np.concatenate(([self.sym], syms)), lens)
+            if kq:
+                self.sym = syms[-1]
+            cph = self.cph + np.arange(1, n + 1) * (2 * math.pi * self.carrier / sr)
+            self.cph = float(cph[-1]) % (2 * math.pi)
+            qam = (sym.real * np.cos(cph) - sym.imag * np.sin(cph)) / math.sqrt(5)  # unit RMS
+            x = math.sqrt(2 * (1 - q)) * x + math.sqrt(q) * qam
+        else:
+            x = math.sqrt(2) * x  # unit RMS
+        env, self.zi = lfilter([self.a], [1, self.a - 1], gate, zi=self.zi)
+        y, self.bp_zi = lfilter(*self.bp, x * env, zi=self.bp_zi)
+        return y
+
 
 class Net:
     def __init__(self, sr):
@@ -339,6 +451,9 @@ class Net:
         self.rx, self.tx = Smooth(0.03, 0.35), Smooth(0.03, 0.35)
         self.bp_rx, self.bp_tx = StateFilter(2, "bandpass"), StateFilter(2, "bandpass")
         self.g_rx = self.g_tx = 0.0
+        self.modem = {c: Modem(sr, *MODEM[c]) for c in ("rx", "tx")}
+        self.gm = {"rx": 0.0, "tx": 0.0}
+        self.style = "hiss"  # for the TUI
         # one buffer per event kind, so the TUI can meter each one separately
         self.shots = {k: OneShots() for k in ("ticks", "ping", "glitch", "sweep")}
         self.lv = dict.fromkeys(("rx", "tx", "ticks", "ping", "glitch", "sweep"), 0.0)  # for the TUI
@@ -395,18 +510,26 @@ class Net:
         self.duck = max(0.0, self.duck - dt)
         duck = 0.15 if self.duck > 0 else 1.0
 
-        self.m, self.lr, self.lt = m, lr, lt
+        self.m, self.lr, self.lt, self.style = m, lr, lt, mix.net_mode
         out = np.zeros((2, n))
+        # net-mode picks the hiss or the modem; the other one ramps out over one block and stops
         for lvl, bp, band, p, attr in ((lr, self.bp_rx, (1100, 2900), 0.25, "g_rx"),
                                        (lt, self.bp_tx, (2600, 6200), 0.75, "g_tx")):
-            g = 0.0 if lvl < 0.02 else db(lerp(-44, -21, lvl)) * min(1.0, lvl / 0.08) * duck * mix.g(attr[2:])
-            g0 = getattr(self, attr)
-            self.lv[attr[2:]] = 0.0
+            c = attr[2:]
+            fade = 0.0 if lvl < 0.02 else min(1.0, lvl / 0.08) * duck * mix.g(c)
+            g = db(lerp(-44, -21, lvl)) * fade if mix.net_mode == "hiss" else 0.0
+            gm = db(lerp(*MODEM_DB, lvl)) * fade if mix.net_mode == "modem" else 0.0
+            g0, gm0 = getattr(self, attr), self.gm[c]
+            x = np.zeros(n)
             if g > 0 or g0 > 0:
-                hiss = pan(self._hiss(n, lvl, bp, band) * ramp(g0, g, n), p)
-                self.lv[attr[2:]] = rms(hiss)
-                out += hiss
+                x += self._hiss(n, lvl, bp, band) * ramp(g0, g, n)
+            if gm > 0 or gm0 > 0:
+                x += self.modem[c].render(n, lvl) * ramp(gm0, gm, n)
+            x = pan(x, p)
+            self.lv[c] = rms(x)
+            out += x
             setattr(self, attr, g)
+            self.gm[c] = gm
 
         # packet ticks
         pps = m["rx_pps"] + m["tx_pps"]
@@ -454,8 +577,17 @@ class Net:
         rate = lambda b: f"{b / 1e6:6.1f} MB/s" if b >= 1e6 else f"{b / 1e3:6.1f} kB/s"
         pps = m.get("rx_pps", 0) + m.get("tx_pps", 0)
         sw = 620 * 3
-        return [("rx", "net", "net rx hiss  L", lv["rx"], [(1100, 2900, 1.0)], f"rx {rate(m.get('rx_bps', 0))}"),
-                ("tx", "net", "net tx hiss  R", lv["tx"], [(2600, 6200, 1.0)], f"tx {rate(m.get('tx_bps', 0))}"),
+        if self.style == "modem":
+            def row(c, side):
+                md = self.modem[c]
+                bands = [(md.mark, md.mark, 1.0), (md.space, md.space, 1.0), (*md.band, md.q)]
+                return (c, "net", f"net {c} modem {side}", lv[c], bands,
+                        f"{c} {rate(m.get(c + '_bps', 0))}  {md.baud:3.0f} baud")
+            rows = [row("rx", "L"), row("tx", "R")]
+        else:
+            rows = [("rx", "net", "net rx hiss  L", lv["rx"], [(1100, 2900, 1.0)], f"rx {rate(m.get('rx_bps', 0))}"),
+                    ("tx", "net", "net tx hiss  R", lv["tx"], [(2600, 6200, 1.0)], f"tx {rate(m.get('tx_bps', 0))}")]
+        return rows + [
                 ("ticks", "evt", "packet ticks", lv["ticks"], [(4600, 6600, 1.0)],
                  f"{pps:7.0f} pkt/s → {self.tick_rate:4.1f} ticks/s"),
                 ("ping", "evt", "new-conn ping", lv["ping"], [(1320, 1500, 1.0)], f"{self.n_conns} connections so far"),
@@ -693,7 +825,7 @@ RESTART_ONLY = ("iface", "net", "ctxt", "netlink", "tray", "rate", "block", "out
 
 def default_settings():
     """Every setting, keyed as in the config file (SPEC §5)."""
-    return {"cpu-mode": "water", "iface": None, "net": True, "ctxt": True, "netlink": True, "tray": True,
+    return {"cpu-mode": "water", "net-mode": "modem", "ctxt-mode": "geiger", "iface": None, "net": True, "ctxt": True, "netlink": True, "tray": True,
             "volume": 0.0, "rate": 48000, "block": 2048, "out": "auto", "device": "default", "tui-lag": None,
             "mute": [], "solo": [], "gain": dict.fromkeys(CHANNELS, 0.0), "range": dict(RANGES)}
 
@@ -715,6 +847,18 @@ def cpu_mode(v):
         raise ValueError(f"expected \"water\" or \"fan\", got \"{v}\" (the core tones now always play; "
                          "\"stream\" became \"water\", \"machine\" became \"fan\")")
     raise ValueError(f"expected \"water\" or \"fan\", got \"{v}\"")
+
+
+def net_mode(v):
+    if v in ("hiss", "modem"):
+        return v
+    raise ValueError(f"expected \"hiss\" or \"modem\", got \"{v}\"")
+
+
+def ctxt_mode(v):
+    if v in ("wood", "geiger"):
+        return v
+    raise ValueError(f"expected \"wood\" or \"geiger\", got \"{v}\"")
 
 
 def check_channel(name, groups):
@@ -774,10 +918,10 @@ def apply_config(cfg, s, text=""):
                     raise ValueError(f"{line_of(text, key, k)}: [{key}] {k}: {e}") from None
             continue
         try:
-            if key == "cpu-mode":
+            if key in ("cpu-mode", "net-mode", "ctxt-mode"):
                 if not isinstance(v, str):
                     raise ValueError(f"expected a string, got {kind(v)}")
-                cpu_mode(v)
+                {"cpu-mode": cpu_mode, "net-mode": net_mode, "ctxt-mode": ctxt_mode}[key](v)
             elif key in ("iface", "device", "out"):
                 if not isinstance(v, str):
                     raise ValueError(f"expected a string, got {kind(v)}")
@@ -819,7 +963,7 @@ def apply_config(cfg, s, text=""):
 
 def apply_cli(args, s):
     """Command-line options override the file."""
-    for key in ("cpu_mode", "iface", "volume", "rate", "block", "out", "tui_lag"):
+    for key in ("cpu_mode", "net_mode", "ctxt_mode", "iface", "volume", "rate", "block", "out", "tui_lag"):
         if getattr(args, key) is not None:
             s[key.replace("_", "-")] = getattr(args, key)
     for key in ("net", "ctxt"):
@@ -874,6 +1018,10 @@ def load_settings(path, required, args):
     return s, read
 
 
+def modes(s):
+    return f"cpu-mode {s['cpu-mode']}; net-mode {s['net-mode']}; ctxt-mode {s['ctxt-mode']}"
+
+
 def mix_summary(s):
     parts = []
     if s["volume"] != 0:
@@ -890,7 +1038,7 @@ def mix_summary(s):
 
 class Mix:
     """What a reload can change while running: per-channel linear gains (0 = muted), cpu-mode,
-    ranges, volume."""
+    net-mode, ctxt-mode, ranges, volume."""
 
     def __init__(self, s):
         expand = lambda names: {c for n in names for c in GROUPS.get(n, (n,))}
@@ -899,6 +1047,8 @@ class Mix:
         self.ranges = dict(s["range"])
         self.volume_db = s["volume"]
         self.bed = s["cpu-mode"]
+        self.net_mode = s["net-mode"]
+        self.ctxt_mode = s["ctxt-mode"]
 
     def g(self, c):
         """Linear gain of a channel; 0 for the bed that cpu-mode didn't pick."""
@@ -922,7 +1072,7 @@ class Engine:
         self.out_rms = self.out_peak = 0.0
 
     def set_mix(self, mix):
-        """New channel gains, cpu-mode, ranges and volume (config reload); gains ramp over the next block."""
+        """New channel gains, cpu-mode, net-mode, ctxt-mode, ranges and volume (config reload); gains ramp over the next block."""
         self.mix, self.master_to = mix, db(mix.volume_db)
 
     def channels(self):
@@ -1083,6 +1233,20 @@ def cpu_mode_arg(v):
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+def net_mode_arg(v):
+    try:
+        return net_mode(v)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def ctxt_mode_arg(v):
+    try:
+        return ctxt_mode(v)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def gain_arg(v):
     ch, eq, val = v.partition("=")
     if not eq:
@@ -1107,6 +1271,10 @@ def main():
     ap.add_argument("--no-config", action="store_true", help="ignore the config file")
     ap.add_argument("--cpu-mode", type=cpu_mode_arg, metavar="water|fan",
                     help="noise under the CPU blade and core tones: water (default) or fan")
+    ap.add_argument("--net-mode", type=net_mode_arg, metavar="modem|hiss",
+                    help="rx/tx sound: dial-up modem warble (default) or bit-crushed data hiss")
+    ap.add_argument("--ctxt-mode", type=ctxt_mode_arg, metavar="geiger|wood",
+                    help="context-switch crackle: Geiger-counter clicks (default) or wooden knocks")
     ap.add_argument("--iface", help="network interface (default: the default-route one, re-checked every 5 s)")
     ap.add_argument("--no-net", action="store_true")
     ap.add_argument("--no-ctxt", action="store_true")
@@ -1148,7 +1316,7 @@ def main():
     if read:
         print(f"ambient-cpu: config {conf_path}", file=sys.stderr)
     mix = f"; mix: {mix_summary(cfg)}" if mix_summary(cfg) else ""
-    print(f"ambient-cpu: cpu-mode {cfg['cpu-mode']}{mix}", file=sys.stderr)
+    print(f"ambient-cpu: {modes(cfg)}{mix}", file=sys.stderr)
     if cfg["out"] == "alsa":  # a config file shared with the Rust version
         print("ambient-cpu: out = \"alsa\" is Rust only; using auto", file=sys.stderr)
         cfg["out"] = "auto"
@@ -1170,11 +1338,11 @@ def main():
         if new["out"] == "alsa":
             new["out"] = "auto"
         later = [k for k in RESTART_ONLY if new[k] != cfg[k]]
-        for k in ("cpu-mode", "volume", "tui-lag", "mute", "solo", "gain", "range"):
+        for k in ("cpu-mode", "net-mode", "ctxt-mode", "volume", "tui-lag", "mute", "solo", "gain", "range"):
             cfg[k] = new[k]
         eng.set_mix(Mix(cfg))
         what = conf_path if read else "no config file, defaults"
-        print(f"ambient-cpu: reloaded config ({what}): cpu-mode {cfg['cpu-mode']}; "
+        print(f"ambient-cpu: reloaded config ({what}): {modes(cfg)}; "
               f"{mix_summary(cfg) or 'all channels on'}", file=sys.stderr)
         if later:
             print(f"ambient-cpu: changed {', '.join(later)} (apply after a restart)", file=sys.stderr)

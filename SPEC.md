@@ -136,25 +136,77 @@ live, on reload) changes the character, not the loudness.
   below 1.1 kHz, under the hiss bands, and its spectral overlap with the rx hiss fell from 0.88 to
   0.21 (tx: 0.81 to 0.05; cosine of the average magnitude spectra, `--simulate` scenario). Its
   energy is ~4 dB above the old clicks'.
+- **`ctxt-mode`** picks the tick sound: `"geiger"` (default, below) or `"wood"` (the knocks above).
+  Switching it (also live, on reload) changes the sound of new ticks; ones already playing finish.
+  Same density mapping: Poisson ticks are what a Geiger counter's are.
+- **Geiger click** (`"geiger"`): one of 10 precomputed 30 ms clicks, modelled on a recorded
+  counter (BBC sound effect, EC45 tube): a fast strike, a resonant body and echoes ~8 ms apart, as
+  if in a tube. The recording rings at ~2 kHz with a broadband edge; this is about an octave lower
+  and softer. Per click, at a random `f` in 750–850 Hz:
+  - strike: `sin(2πft)·e^(−t/1.2 ms) + 0.8·sin(6πft)·e^(−t/0.6 ms)` (fundamental and 3rd
+    harmonic, the hollow sound of a closed pipe), plus 0.3 × a snap (white noise, τ 0.1 ms,
+    one-pole low-pass at 3 kHz);
+  - body: `0.16·sin(2πft)·e^(−t/12 ms)`;
+  - echoes of strike + snap, one-pole low-passed at 2.5 kHz: 3.5 ms ×0.3, 11.5 ms ×0.22,
+    19.5 ms ×0.12;
+  - peak-normalized. The decay follows the recording's (−6, −12, −18, −24, −23 (echo), −30,
+    −36 dB at 0, 1, 3, 6, 11, 14, 22 ms; recording −9, −10, −20, −27, −20, −23, −34). Spectral
+    centroid ~930 Hz (recording 2.1 kHz), 88% of the energy below 1.3 kHz, 0.5% above 4 kHz
+    (recording 8% / 1%).
+  - Level −33 dB × random 0.85–1 (a counter's clicks are all alike), pan 0.4–0.6 (one device):
+    ~3 dB under the knocks (solo, full load: −56.6 vs −53.4 dBFS RMS).
+  - Spectral overlap (as above) with the modem 0.12 rx / 0.15 tx, with the hiss 0.46 / 0.29
+    (knocks: 0.11 / 0.01 and 0.27 / 0.07): it is meant for `net-mode = "modem"`.
+  - History: the first version was a 6 ms click, a white-noise snap (τ 0.12 ms) over a ring at
+    1.0–1.1 kHz (τ 0.8 ms), at −28 dB; 18% of its energy was above 4 kHz, which made it thin and
+    high.
 
 ### 4.4 Network (main interface)
 
 | Signal | Mapping | Sound |
 |---|---|---|
-| rx bytes/s | `logmap(2e3, 6e7)` (`[range] net-bytes`), smoothing attack 30 ms / release 350 ms | Data hiss: sample-and-hold (factor 10 → 3 as level rises), quantized, gated in 160-sample chunks (on-probability 0.2 → 0.97), band-pass 1.1–2.9 kHz, pan 0.25 (left). Gain `lerp(−44 → −21 dB)`; silent below level 0.02, fades in up to 0.08 |
+| rx bytes/s | `logmap(2e3, 6e7)` (`[range] net-bytes`), smoothing attack 30 ms / release 350 ms | `net-mode = "hiss"` (`"modem"`, the default: see below). Data hiss: sample-and-hold (factor 10 → 3 as level rises), quantized, gated in 160-sample chunks (on-probability 0.2 → 0.97), band-pass 1.1–2.9 kHz, pan 0.25 (left). Gain `lerp(−44 → −21 dB)`; silent below level 0.02, fades in up to 0.08 |
 | tx bytes/s | same | Same, with band-pass 2.6–6.2 kHz and pan 0.75 (right) |
 | packets/s (rx + tx) | `logmap(20, 5e4)^1.5 × 40` ticks/s (`[range] net-packets`) | 4 ms sine blips at 4.6–6.6 kHz, −35 dB, panned by rx/tx share |
 | New TCP connections | Per new connection, max 4 per block | Sonar ping: glide 1500 → 1320 Hz, 260 ms, 40 ms decay, echo at 95 ms (×0.3), −30 dB |
-| TCP retransmits | Any delta > 0; cooldown 0.45 s; intensity `logmap(Δ, 1, 300)` (`[range] retrans`) | Glitch: 3–6 stutters of square-wave buzz (70–140 Hz) × crushed noise, 18–35 ms each with gaps between; level −31 + 7·intensity dB. The data hiss is ducked to 15% for the glitch's duration (not when the glitch channel is muted) |
+| TCP retransmits | Any delta > 0; cooldown 0.45 s; intensity `logmap(Δ, 1, 300)` (`[range] retrans`) | Glitch: 3–6 stutters of square-wave buzz (70–140 Hz) × crushed noise, 18–35 ms each with gaps between; level −31 + 7·intensity dB. The data hiss (or modem) is ducked to 15% for the glitch's duration (not when the glitch channel is muted) |
 | Link up / down | link state transition on any interface (not only the main one, §3) | 0.55 s harmonic sweep: 90 → 620 Hz swelling up on link up, 620 → 70 Hz decaying on link down, −24 dB |
+
+**Modem** (`net-mode = "modem"`, the default): rx and tx as a dial-up modem instead of the hiss, from the
+handshake recording that inspired it (V.21 FSK, then the scrambled-data roar). Same level `x`
+(the smoothed `logmap` above), pans (rx 0.25, tx 0.75), threshold and fade-in, and ducking.
+Switching `net-mode` (also live, on reload) ramps one out and the other in over one block; the
+silent one isn't computed. Per direction:
+
+- **FSK bursts:** async serial frames of 10 bits (start bit = space, 8 random data bits, stop
+  bit = mark) as continuous-phase FSK, mark below space as in V.21. rx: mark 1650 Hz / space
+  1850 Hz (V.21's answer channel). tx: 2950 / 3350 Hz, clear of the rx band. Baud rate
+  `explerp(150 → 600, x)`; each frame plays with probability `lerp(0.2 → 0.97, x)`, else it is a
+  silent gap. Gate envelope: one pole, τ = 3 ms (no clicks).
+- **Data roar:** from `x` = 0.4 up, a 16-QAM signal (random points, I/Q ∈ {±1, ±3}, 600
+  symbols/s) on a carrier at the band centre (rx 1750 Hz, tx 3150 Hz) takes over a share
+  `q = 0.5 × clamp((x − 0.4) / 0.6, 0, 1)` of the power; FSK and QAM are each scaled to unit RMS
+  and mixed as `√(1−q)·fsk + √q·qam`, under the same gate.
+- Band-pass (2nd-order Butterworth, fixed): rx 1.3–2.3 kHz, tx 2.55–3.8 kHz.
+- Gain `lerp(−41 → −18 dB, x)`: 3 dB over the hiss curve, because the raw signal is 4–5 dB
+  quieter than the hiss's. Measured (`--simulate`, `--solo net`): 1–3 dB below the hiss in RMS,
+  because tones in this band stand out more than noise (download −23 vs −21.8 dBFS, upload
+  −29 vs −26.4); ~90% of the rx energy is in 1.1–2.4 kHz and ~90% of the tx energy in 2.4–4 kHz
+  (the hiss: 59% / 47%, with 40% of the upload above 4 kHz). Same CPU cost as the hiss in Rust;
+  cheaper in the prototype (its band-pass is designed once, not every block).
 
 ### 4.5 Master
 
 Sum of layers × `--volume` (dB, ramped over one block when a reload changes it), then `tanh`
 soft limiter, then s16le stereo.
-Measured levels in the demo scenario (seconds 2–8 idle, 25–35 full load): about −32 dBFS RMS at
-idle and −21.5 dBFS at full load with the water bed; about −33 and −22 dBFS with the fan.
-(Before the bed rework, the same windows gave −32 / −20 for the old `machine` mode.)
+Measured levels in the demo scenario (seconds 2–8 idle, 25–35 full load; RMS over both
+channels, mean of 4 Rust renders): with the defaults (water, modem, geiger) about −33.7 dBFS
+at idle and −19 dBFS at full load; with the fan bed −34 / −21.7. With `net-mode = "hiss"` and
+`ctxt-mode = "wood"` (the defaults before the modem): −32 / −19.4; the modem's browsing bursts
+sit 1–3 dB under the hiss's, hence the quieter idle.
+(Earlier figures, −32 / −21.5 for the water bed and −33 / −22 for the fan, don't reproduce at
+full load with this method: the water bed measures ~2 dB louder. Before the bed rework, the same
+windows gave −32 / −20 for the old `machine` mode.)
 
 ## 5. Architecture
 
@@ -195,7 +247,8 @@ LiveSource / SimSource ──poll()──► metrics dict ──► Engine.rende
   `--no-default-features` leaves it out entirely.
 - **TUI** (`--tui`): live per-channel meters drawn on stderr (ANSI, alternate screen, no
   extra dependency). One row per audible channel: the CPU bed (water or fan, whichever
-  `cpu-mode` picked), blade tone, core voices; ctxt crackle; rx hiss, tx hiss, packet ticks, connection ping, retransmit
+  `cpu-mode` picked), blade tone, core voices; ctxt crackle; rx, tx (hiss, or modem with its
+  baud rate), packet ticks, connection ping, retransmit
   glitch, link sweep. Each row shows the channel's measured block RMS (dBFS, scale −60…−12,
   30 dB/s release so short events stay visible), a strip marking where the channel sits in the
   spectrum (log 20 Hz–20 kHz, shaded by level, dotted where it is silent), and the metric
@@ -227,6 +280,8 @@ keys (`netlink`, `tray`, `device`, `out = "alsa"`) are accepted and ignored by t
 | Key | Type | CLI | Applies |
 |---|---|---|---|
 | `cpu-mode` | `"water"` \| `"fan"` (the CPU noise bed, §4.1) | `--cpu-mode` | at once |
+| `net-mode` | `"hiss"` \| `"modem"` (the rx / tx sound, §4.4) | `--net-mode` | at once |
+| `ctxt-mode` | `"wood"` \| `"geiger"` (the crackle's tick sound, §4.3) | `--ctxt-mode` | at once |
 | `iface` | string | `--iface` | restart |
 | `net`, `ctxt` | bool | `--no-net`, `--no-ctxt` | restart |
 | `netlink`, `tray` | bool (Rust only) | `--no-netlink`, `--no-tray` | restart |
@@ -253,8 +308,8 @@ keys (`netlink`, `tray`, `device`, `out = "alsa"`) are accepted and ignored by t
   unchanged), except a silent CPU bed, which skips its noise and filters (that is what makes
   `cpu-mode` live); `--no-net` / `--no-ctxt` remove a layer entirely.
 - **Reload:** `SIGHUP` (`systemctl --user reload ambient-cpu`) or Reload config in the tray menu
-  re-reads the file, re-applies the command line and validates the result. `cpu-mode`, mute,
-  solo, gains, ranges, volume and `tui-lag` take effect from the next block (also while paused); changed
+  re-reads the file, re-applies the command line and validates the result. `cpu-mode`,
+  `net-mode`, `ctxt-mode`, mute, solo, gains, ranges, volume and `tui-lag` take effect from the next block (also while paused); changed
   restart-only keys are named in a log line and keep their running values. A reload that fails
   logs the error and changes nothing.
 - **Validation:** unknown tables and keys, wrong types, unknown channel names, non-finite numbers,
@@ -267,14 +322,15 @@ keys (`netlink`, `tray`, `device`, `out = "alsa"`) are accepted and ignored by t
   strings, integers, floats (`6e7`, `1_000`), booleans and arrays (which may span lines). Inline
   tables, dotted and quoted keys, multi-line strings, dates and arrays of tables are errors. The
   prototype uses Python's `tomllib` (full TOML) with the same schema checks and messages.
-- At startup, the file in use, the `cpu-mode` and any non-default mix (`volume -3 dB; solo fan;
+- At startup, the file in use, the three modes and any non-default mix (`volume -3 dB; solo fan;
   gain tx -6 dB`) are logged.
 
 ### CLI
 
 ```
 --config FILE  --no-config
---cpu-mode water|fan        --iface IF   --no-net   --no-ctxt
+--cpu-mode water|fan        --net-mode hiss|modem   --ctxt-mode wood|geiger
+--iface IF   --no-net   --no-ctxt
 --mute LIST  --solo LIST    --gain CH=DB
 --ctxt-lo N  --ctxt-hi N    --volume dB  --rate Hz  --block N
 --out auto|alsa|pacat|aplay|pw-cat|stdout   --device NAME     (alsa and --device: Rust only)

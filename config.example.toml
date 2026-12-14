@@ -1,11 +1,13 @@
 # ambient-cpu config: copy to ~/.config/ambient-cpu/config.toml (or pass --config FILE).
 # Every key is optional; the values shown are the defaults. Options given on the command line
 # override this file. SIGHUP (`systemctl --user reload ambient-cpu`) or "Reload config" in the
-# tray menu re-reads it: cpu-mode, mute, solo, [gain], [range], volume and tui-lag apply at
+# tray menu re-reads it: cpu-mode, net-mode, ctxt-mode, mute, solo, [gain], [range], volume and tui-lag apply at
 # once, the rest after a restart. Errors are reported with their line; at start they stop
 # ambient-cpu, on a reload the running settings stay. Format: a subset of TOML (SPEC.md §5).
 
 # cpu-mode = "water"       # noise under the CPU blade and core tones: "water" or "fan"
+# net-mode = "modem"       # rx / tx sound: "modem" (dial-up warble) or "hiss" (bit-crushed data hiss)
+# ctxt-mode = "geiger"     # crackle: "geiger" (counter clicks) or "wood" (knocks; pair with "hiss")
 # iface = "wlan0"          # network interface; default: the default-route one, re-checked every 5 s
 # net = true               # network layer (false = --no-net)
 # ctxt = true              # context-switch crackle (false = --no-ctxt)
@@ -33,6 +35,6 @@
 # Metric values mapped to the quietest / loudest (or sparsest / densest) end, as [lo, hi]
 # on a log scale. Tune ctxt per machine: --debug prints ctxt/s at idle and under load.
 # ctxt = [3000, 500000]        # context switches/s -> crackle density
-# net-bytes = [2000, 6e7]      # rx / tx bytes/s -> hiss level
+# net-bytes = [2000, 6e7]      # rx / tx bytes/s -> hiss / modem level
 # net-packets = [20, 50000]    # packets/s -> tick density
 # retrans = [1, 300]           # retransmits per poll -> glitch intensity

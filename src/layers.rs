@@ -100,6 +100,38 @@ impl Bed {
     }
 }
 
+/// How rx / tx traffic sounds (`net-mode`, SPEC §4.4): data hiss or dial-up modem.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NetMode {
+    Hiss,
+    Modem,
+}
+
+impl NetMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            NetMode::Hiss => "hiss",
+            NetMode::Modem => "modem",
+        }
+    }
+}
+
+/// How context switches sound (`ctxt-mode`, SPEC §4.3): wooden knocks or Geiger-counter clicks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CtxtMode {
+    Wood,
+    Geiger,
+}
+
+impl CtxtMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            CtxtMode::Wood => "wood",
+            CtxtMode::Geiger => "geiger",
+        }
+    }
+}
+
 /// What the config file can change while running (reloaded on SIGHUP / tray).
 #[derive(Clone, PartialEq, Debug)]
 pub struct Mix {
@@ -107,11 +139,13 @@ pub struct Mix {
     pub volume_db: f64,
     pub ranges: Ranges,
     pub bed: Bed,
+    pub net_mode: NetMode,
+    pub ctxt_mode: CtxtMode,
 }
 
 impl Default for Mix {
     fn default() -> Self {
-        Mix { gain: [1.0; NCH], volume_db: 0.0, ranges: Ranges::default(), bed: Bed::Water }
+        Mix { gain: [1.0; NCH], volume_db: 0.0, ranges: Ranges::default(), bed: Bed::Water, net_mode: NetMode::Modem, ctxt_mode: CtxtMode::Geiger }
     }
 }
 
@@ -475,11 +509,18 @@ impl Cpu {
 
 // --------------------------------------------------------------------------- crackle
 
-/// Wooden knocks; density follows context switches/s on a log scale.
+// Geiger clicks (SPEC §4.3, ctxt-mode "geiger"): speaker ring Hz, level dB, pan range.
+const GEIGER_F: (f64, f64) = (750.0, 850.0);
+const GEIGER_DB: f64 = -33.0; // ~3 dB under the knocks in RMS at the same density
+const GEIGER_PAN: (f64, f64) = (0.4, 0.6); // one device, not knocks all around
+
+/// Wooden knocks or Geiger clicks (`ctxt-mode`); density follows context switches/s on a log scale.
 pub struct Crackle {
     sr: f64,
     rng: Rng,
     clicks: Vec<Vec<f64>>,
+    geiger: Vec<Vec<f64>>,
+    mode: CtxtMode, // for the TUI
     shots: OneShots,
     level: f64,
     ctxt: f64,
@@ -489,7 +530,13 @@ pub struct Crackle {
 impl Crackle {
     pub fn new(sr: f64, mut rng: Rng) -> Self {
         let clicks = (0..10).map(|_| make_knock(sr, 480.0 * (880.0f64 / 480.0).powf(rng.uniform()), 40.0, 9.0)).collect();
-        Crackle { sr, rng, clicks, shots: OneShots::new(), level: 0.0, ctxt: 0.0, density: 0.0 }
+        let geiger = (0..10)
+            .map(|_| {
+                let f = rng.range(GEIGER_F.0, GEIGER_F.1);
+                make_geiger(sr, f, &mut rng)
+            })
+            .collect();
+        Crackle { sr, rng, clicks, geiger, mode: CtxtMode::Wood, shots: OneShots::new(), level: 0.0, ctxt: 0.0, density: 0.0 }
     }
 
     pub fn render(&mut self, ctxt_rate: f64, mix: &Mix, l: &mut [f64], r: &mut [f64]) {
@@ -499,10 +546,17 @@ impl Crackle {
         let density = 0.3 * 200f64.powf(x); // 0.3/s at the low end ... 60/s at the high end
         self.ctxt = ctxt_rate;
         self.density = density;
+        self.mode = mix.ctxt_mode;
+        let geiger = self.mode == CtxtMode::Geiger;
         for _ in 0..self.rng.poisson(density * n as f64 / self.sr) {
-            let c = &self.clicks[self.rng.below(self.clicks.len())];
-            let g = db(-35.0) * self.rng.range(0.4, 1.0) * mix.g(Ch::Crackle);
-            let p = self.rng.range(0.15, 0.85);
+            let bank = if geiger { &self.geiger } else { &self.clicks };
+            let c = &bank[self.rng.below(bank.len())];
+            let (g, p) = if geiger {
+                (db(GEIGER_DB) * self.rng.range(0.85, 1.0), self.rng.range(GEIGER_PAN.0, GEIGER_PAN.1))
+            } else {
+                (db(-35.0) * self.rng.range(0.4, 1.0), self.rng.range(0.15, 0.85))
+            };
+            let g = g * mix.g(Ch::Crackle);
             let off = self.rng.below(n);
             if g > 0.0 {
                 self.shots.add(c, g, p, off);
@@ -512,7 +566,11 @@ impl Crackle {
     }
 
     pub fn channels(&self, out: &mut Vec<Channel>) {
-        out.push(ch(Ch::Crackle, Group::Ctxt, "ctxt crackle", self.level, vec![(480.0, 880.0, 1.0), (1325.0, 2430.0, 0.18)],
+        let (label, bands) = match self.mode {
+            CtxtMode::Wood => ("ctxt crackle", vec![(480.0, 880.0, 1.0), (1325.0, 2430.0, 0.18)]),
+            CtxtMode::Geiger => ("ctxt geiger", vec![(GEIGER_F.0, GEIGER_F.1, 1.0), (3.0 * GEIGER_F.0, 3.0 * GEIGER_F.1, 0.3)]),
+        };
+        out.push(ch(Ch::Crackle, Group::Ctxt, label, self.level, bands,
             format!("{:7.1}k ctxt/s → {:4.1} clicks/s", self.ctxt / 1e3, self.density)));
     }
 }
@@ -525,6 +583,141 @@ struct Hiss {
     pan: (f64, f64),
     g: f64,
     level: f64,
+    modem: Modem,
+    gm: f64, // the modem's gain (net-mode "modem"); g is the hiss's
+}
+
+// Modem constants (SPEC §4.4, net-mode "modem"): per direction mark / space Hz (FSK), QAM
+// carrier Hz and band-pass Hz. rx is V.21's answer channel; tx sits higher, clear of the rx band.
+const MODEM_RX: (f64, f64, f64, (f64, f64)) = (1650.0, 1850.0, 1750.0, (1300.0, 2300.0));
+const MODEM_TX: (f64, f64, f64, (f64, f64)) = (2950.0, 3350.0, 3150.0, (2550.0, 3800.0));
+const MODEM_BAUD: (f64, f64) = (150.0, 600.0); // FSK bits/s, explerp with level
+const MODEM_QAM_BAUD: f64 = 600.0; // 16-QAM symbols/s
+const MODEM_DB: (f64, f64) = (-41.0, -18.0); // 3 dB over the hiss curve: the raw signal is 4-5 dB quieter
+
+fn rot(f: f64, sr: f64) -> (f64, f64) {
+    let w = 2.0 * PI * f / sr;
+    (w.cos(), w.sin())
+}
+
+fn turn(p: (f64, f64), r: (f64, f64)) -> (f64, f64) {
+    (p.0 * r.0 - p.1 * r.1, p.1 * r.0 + p.0 * r.1)
+}
+
+/// Adds `x` with a gain ramp g0 -> g1 into (l, r) at pan gains `pan`; returns the sum of squares.
+fn add_panned(x: &[f64], g0: f64, g1: f64, (pl, pr): (f64, f64), l: &mut [f64], r: &mut [f64]) -> f64 {
+    let dg = (g1 - g0) / x.len() as f64;
+    let mut ss = 0.0;
+    for (i, &v) in x.iter().enumerate() {
+        let y = v * (g0 + dg * i as f64);
+        l[i] += y * pl;
+        r[i] += y * pr;
+        ss += y * y;
+    }
+    ss
+}
+
+fn unit(p: (f64, f64)) -> (f64, f64) {
+    let m = (p.0 * p.0 + p.1 * p.1).sqrt();
+    (p.0 / m, p.1 / m)
+}
+
+/// Dial-up modem voice for one direction (net-mode "modem"). Bursts of async serial frames
+/// (start bit, 8 random data bits, stop bit) as continuous-phase FSK, mark below space like
+/// V.21; frames are on with probability lerp(0.2, 0.97, level) and the baud rate rises with level.
+/// From level 0.4 up, a 16-QAM "scrambled data" carrier fades in under the warble, like the end
+/// of a handshake. Gated with a 3 ms envelope (no clicks) and band-passed around the channel.
+struct Modem {
+    sr: f64,
+    mark: f64,
+    space: f64,
+    band: (f64, f64),
+    rot_mark: (f64, f64),
+    rot_space: (f64, f64),
+    rot_carrier: (f64, f64),
+    bp: Bandpass,
+    until: usize, // samples left of the current bit
+    pos: u8,      // bit within the 10-bit frame
+    bit: bool,    // true = mark
+    on: bool,     // the current frame plays
+    sym_until: usize,
+    sym: (f64, f64), // 16-QAM point (I, Q)
+    ph: (f64, f64),  // FSK phasor
+    cph: (f64, f64), // QAM carrier phasor
+    env: f64,
+    a: f64, // envelope pole
+    // for the TUI
+    baud: f64,
+    q: f64,
+}
+
+impl Modem {
+    fn new(sr: f64, (mark, space, carrier, band): (f64, f64, f64, (f64, f64))) -> Self {
+        Modem {
+            sr,
+            mark,
+            space,
+            band,
+            rot_mark: rot(mark, sr),
+            rot_space: rot(space, sr),
+            rot_carrier: rot(carrier, sr),
+            bp: Bandpass::new(band.0, band.1, sr),
+            until: 0,
+            pos: 9,
+            bit: true,
+            on: false,
+            sym_until: 0,
+            sym: (0.0, 0.0),
+            ph: (1.0, 0.0),
+            cph: (1.0, 0.0),
+            env: 0.0,
+            a: 1.0 - (-1.0 / (0.003 * sr)).exp(),
+            baud: MODEM_BAUD.0,
+            q: 0.0,
+        }
+    }
+
+    /// One block into `out`: unit RMS while a frame plays (before the band-pass), then band-passed.
+    fn render(&mut self, rng: &mut Rng, lvl: f64, out: &mut [f64]) {
+        self.baud = explerp(MODEM_BAUD.0, MODEM_BAUD.1, lvl);
+        let period = ((self.sr / self.baud).round_ties_even() as usize).max(1);
+        let qp = ((self.sr / MODEM_QAM_BAUD).round_ties_even() as usize).max(1);
+        let p_on = lerp(0.2, 0.97, lvl);
+        let q = 0.5 * ((lvl - 0.4) / 0.6).clamp(0.0, 1.0); // QAM's share of the power
+        self.q = q;
+        let (af, aq) = ((2.0 * (1.0 - q)).sqrt(), (q / 5.0).sqrt()); // 16-QAM: mean |point|² = 10
+        let (mut ph, mut cph, mut env) = (self.ph, self.cph, self.env);
+        for x in out.iter_mut() {
+            if self.until == 0 {
+                self.pos = (self.pos + 1) % 10;
+                if self.pos == 0 {
+                    self.on = rng.uniform() < p_on;
+                }
+                self.bit = match self.pos {
+                    0 => false, // start bit = space
+                    9 => true,  // stop bit = mark
+                    _ => rng.uniform() < 0.5,
+                };
+                self.until = period;
+            }
+            self.until -= 1;
+            ph = turn(ph, if self.bit { self.rot_mark } else { self.rot_space });
+            let mut s = af * ph.1;
+            if q > 0.0 {
+                if self.sym_until == 0 {
+                    let lv = |r: &mut Rng| (2 * r.below(4)) as f64 - 3.0;
+                    self.sym = (lv(rng), lv(rng));
+                    self.sym_until = qp;
+                }
+                self.sym_until -= 1;
+                cph = turn(cph, self.rot_carrier);
+                s += aq * (self.sym.0 * cph.0 - self.sym.1 * cph.1);
+            }
+            env += ((if self.on { 1.0 } else { 0.0 }) - env) * self.a;
+            *x = self.bp.tick(s * env);
+        }
+        (self.ph, self.cph, self.env) = (unit(ph), unit(cph), env);
+    }
 }
 
 #[derive(Default)]
@@ -540,6 +733,7 @@ pub struct Net {
     rx: Hiss,
     tx: Hiss,
     mono: Vec<f64>,
+    mode: NetMode, // for the TUI
     ticks: Vec<Vec<f64>>,
     ping: Vec<f64>,
     sweep_up: Vec<f64>,
@@ -561,7 +755,15 @@ pub struct Net {
 
 impl Net {
     pub fn new(sr: f64, rng: Rng) -> Self {
-        let hiss = |f1, f2, p| Hiss { smooth: Smooth::new(0.03, 0.35, 0.0), bp: Bandpass::new(f1, f2, sr), pan: pan_gains(p), g: 0.0, level: 0.0 };
+        let hiss = |f1, f2, p, m| Hiss {
+            smooth: Smooth::new(0.03, 0.35, 0.0),
+            bp: Bandpass::new(f1, f2, sr),
+            pan: pan_gains(p),
+            g: 0.0,
+            level: 0.0,
+            modem: Modem::new(sr, m),
+            gm: 0.0,
+        };
         let ticks = [4600.0, 5200.0, 5900.0, 6600.0].iter().map(|&f| make_blip(sr, f, 4.0, 0.7, f)).collect();
         let dry = make_blip(sr, 1500.0, 260.0, 40.0, 1320.0);
         let d = (0.095 * sr) as usize;
@@ -569,9 +771,10 @@ impl Net {
         Net {
             sr,
             rng,
-            rx: hiss(1100.0, 2900.0, 0.25),
-            tx: hiss(2600.0, 6200.0, 0.75),
+            rx: hiss(1100.0, 2900.0, 0.25, MODEM_RX),
+            tx: hiss(2600.0, 6200.0, 0.75, MODEM_TX),
             mono: Vec::new(),
+            mode: NetMode::Hiss,
             ticks,
             ping,
             sweep_up: make_sweep(sr, true),
@@ -590,39 +793,39 @@ impl Net {
         }
     }
 
-    /// Bit-crushed, packet-gated data hiss for one direction, added into (l, r).
+    /// One direction's traffic, added into (l, r): the bit-crushed, packet-gated data hiss or the
+    /// modem, as `net-mode` picks; the other one ramps out over one block and then stops.
     #[allow(clippy::too_many_arguments)]
-    fn hiss(rng: &mut Rng, h: &mut Hiss, mono: &mut [f64], lvl: f64, duck: f64, gain: f64, l: &mut [f64], r: &mut [f64]) {
+    fn hiss(rng: &mut Rng, h: &mut Hiss, mode: NetMode, mono: &mut [f64], lvl: f64, duck: f64, gain: f64, l: &mut [f64], r: &mut [f64]) {
         let n = mono.len();
-        let g = if lvl < 0.02 { 0.0 } else { db(lerp(-44.0, -21.0, lvl)) * (lvl / 0.08).min(1.0) * duck * gain };
-        let g0 = h.g;
-        h.g = g;
-        h.level = 0.0;
-        if g <= 0.0 && g0 <= 0.0 {
-            return;
-        }
-        let hold = (lerp(10.0, 3.0, lvl).round_ties_even() as usize).max(1); // sample-and-hold: grainier at low levels
-        let p_on = lerp(0.2, 0.97, lvl);
-        let (mut held, mut until_hold) = (0.0, 0);
-        for chunk in mono.chunks_mut(160) {
-            let gate = if rng.uniform() < p_on { 1.0 } else { 0.0 }; // random gating = packetised chatter
-            for x in chunk {
-                if until_hold == 0 {
-                    held = (rng.normal() * 2.5).round_ties_even() / 2.5; // coarse quantisation = "digital"
-                    until_hold = hold;
-                }
-                until_hold -= 1;
-                *x = h.bp.tick(held * gate) * 3.0;
-            }
-        }
-        let (dg, (pl, pr)) = ((g - g0) / n as f64, h.pan);
+        let fade = if lvl < 0.02 { 0.0 } else { (lvl / 0.08).min(1.0) * duck * gain };
+        let g = if mode == NetMode::Hiss { db(lerp(-44.0, -21.0, lvl)) * fade } else { 0.0 };
+        let gm = if mode == NetMode::Modem { db(lerp(MODEM_DB.0, MODEM_DB.1, lvl)) * fade } else { 0.0 };
+        let (g0, gm0) = (h.g, h.gm);
+        (h.g, h.gm) = (g, gm);
         let mut ss = 0.0;
-        for i in 0..n {
-            let x = mono[i] * (g0 + dg * i as f64);
-            l[i] += x * pl;
-            r[i] += x * pr;
-            ss += x * x;
+        if gm > 0.0 || gm0 > 0.0 {
+            h.modem.render(rng, lvl, mono);
+            ss += add_panned(mono, gm0, gm, h.pan, l, r);
         }
+        if g > 0.0 || g0 > 0.0 {
+            let hold = (lerp(10.0, 3.0, lvl).round_ties_even() as usize).max(1); // sample-and-hold: grainier at low levels
+            let p_on = lerp(0.2, 0.97, lvl);
+            let (mut held, mut until_hold) = (0.0, 0);
+            for chunk in mono.chunks_mut(160) {
+                let gate = if rng.uniform() < p_on { 1.0 } else { 0.0 }; // random gating = packetised chatter
+                for x in chunk {
+                    if until_hold == 0 {
+                        held = (rng.normal() * 2.5).round_ties_even() / 2.5; // coarse quantisation = "digital"
+                        until_hold = hold;
+                    }
+                    until_hold -= 1;
+                    *x = h.bp.tick(held * gate) * 3.0;
+                }
+            }
+            ss += add_panned(mono, g0, g, h.pan, l, r);
+        }
+        // both play only in the block of a net-mode switch, uncorrelated: their powers add
         h.level = (ss / (2 * n) as f64).sqrt(); // pan is equal-power: L² + R² = x²
     }
 
@@ -659,8 +862,9 @@ impl Net {
         self.duck = (self.duck - dt).max(0.0);
         let duck = if self.duck > 0.0 { 0.15 } else { 1.0 };
         fit(&mut self.mono, n);
-        Self::hiss(&mut self.rng, &mut self.rx, &mut self.mono, lr, duck, mix.g(Ch::Rx), l, r);
-        Self::hiss(&mut self.rng, &mut self.tx, &mut self.mono, lt, duck, mix.g(Ch::Tx), l, r);
+        self.mode = mix.net_mode;
+        Self::hiss(&mut self.rng, &mut self.rx, self.mode, &mut self.mono, lr, duck, mix.g(Ch::Rx), l, r);
+        Self::hiss(&mut self.rng, &mut self.tx, self.mode, &mut self.mono, lt, duck, mix.g(Ch::Tx), l, r);
 
         // packet ticks
         let pps = m.rx_pps + m.tx_pps;
@@ -728,9 +932,20 @@ impl Net {
             None => "no link changes yet".into(),
         };
         let c = &self.count;
+        if self.mode == NetMode::Modem {
+            let row = |id, label, h: &Hiss, bps| {
+                let md = &h.modem;
+                let bands = vec![(md.mark, md.mark, 1.0), (md.space, md.space, 1.0), (md.band.0, md.band.1, md.q)];
+                ch(id, Group::Net, label, h.level, bands, format!("{} {}  {:3.0} baud", id.name(), rate(bps), md.baud))
+            };
+            out.extend([row(Ch::Rx, "net rx modem L", &self.rx, m.rx_bps), row(Ch::Tx, "net tx modem R", &self.tx, m.tx_bps)]);
+        } else {
+            out.extend([
+                ch(Ch::Rx, Group::Net, "net rx hiss  L", self.rx.level, vec![(1100.0, 2900.0, 1.0)], format!("rx {}", rate(m.rx_bps))),
+                ch(Ch::Tx, Group::Net, "net tx hiss  R", self.tx.level, vec![(2600.0, 6200.0, 1.0)], format!("tx {}", rate(m.tx_bps))),
+            ]);
+        }
         out.extend([
-            ch(Ch::Rx, Group::Net, "net rx hiss  L", self.rx.level, vec![(1100.0, 2900.0, 1.0)], format!("rx {}", rate(m.rx_bps))),
-            ch(Ch::Tx, Group::Net, "net tx hiss  R", self.tx.level, vec![(2600.0, 6200.0, 1.0)], format!("tx {}", rate(m.tx_bps))),
             ch(Ch::Ticks, Group::Evt, "packet ticks", self.lv[0], vec![(4600.0, 6600.0, 1.0)],
                 format!("{pps:7.0} pkt/s → {:4.1} ticks/s", self.tick_rate)),
             ch(Ch::Ping, Group::Evt, "new-conn ping", self.lv[1], vec![(1320.0, 1500.0, 1.0)], format!("{} connections so far", c.conns)),

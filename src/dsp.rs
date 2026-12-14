@@ -392,6 +392,38 @@ pub fn make_knock(sr: f64, f: f64, length_ms: f64, decay_ms: f64) -> Vec<f64> {
     w
 }
 
+/// Geiger-counter click, 30 ms, peak-normalized, shaped after a recorded counter but lower and
+/// softer: a hollow strike (f and its 3rd harmonic, like a closed pipe; τ 1.2 / 0.6 ms) with a
+/// soft snap (noise, τ 0.1 ms, one-pole low-pass at 3 kHz), a body ringing on at f (τ 12 ms),
+/// and the tube's echoes of strike + snap (low-passed at 2.5 kHz) at 3.5, 11.5 and 19.5 ms.
+pub fn make_geiger(sr: f64, f: f64, rng: &mut Rng) -> Vec<f64> {
+    let n = (sr * 0.03) as usize;
+    let lp = |fc: f64| 1.0 - (-2.0 * PI * fc / sr).exp();
+    let (a_snap, a_echo) = (lp(3000.0), lp(2500.0));
+    let (mut snap, mut wet) = (0.0, 0.0);
+    let mut dry = vec![0.0; n]; // strike + snap
+    let mut echo = vec![0.0; n]; // its low-passed copy, for the echoes
+    let mut w = vec![0.0; n];
+    for i in 0..n {
+        let t = i as f64 / sr;
+        let ph = 2.0 * PI * f * t;
+        snap += (rng.normal() * (-t / 0.0001).exp() - snap) * a_snap;
+        dry[i] = ph.sin() * (-t / 0.0012).exp() + 0.8 * (3.0 * ph).sin() * (-t / 0.0006).exp() + 0.3 * snap;
+        wet += (dry[i] - wet) * a_echo;
+        echo[i] = wet;
+        w[i] = dry[i] + 0.16 * ph.sin() * (-t / 0.012).exp();
+    }
+    for (d, g) in [(0.0035, 0.3), (0.0115, 0.22), (0.0195, 0.12)] {
+        let k = (d * sr) as usize;
+        for i in k..n {
+            w[i] += g * echo[i - k];
+        }
+    }
+    let peak = w.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-12);
+    w.iter_mut().for_each(|x| *x /= peak);
+    w
+}
+
 /// Exponential glide f -> f_end over the whole length, 2 ms attack, exponential decay.
 pub fn make_blip(sr: f64, f: f64, length_ms: f64, decay_ms: f64, f_end: f64) -> Vec<f64> {
     let n = (sr * length_ms / 1000.0) as usize;

@@ -28,7 +28,7 @@ The Python prototype takes the same flags (`python3 prototype/ambient-cpu.py ...
 
 To check a change to the sound, render the `--simulate` scenario to WAV, because it is deterministic in structure though not seeded. Then compare levels and spectra before and after. SPEC.md gives reference measurements to check against:
 - §4.1 (CPU noise bed, `--cpu-mode water` (default) or `fan`; render one alone with `--solo water` or `--cpu-mode fan --solo fan`): water has ~50% of its energy above 600 Hz at idle and ~94% below 600 Hz at full load; the fan has 25% above 1.1 kHz at full load.
-- §4.5: about −32 dBFS RMS at idle and −21.5 dBFS at full load with the water bed (−33 / −22 with the fan), seconds 2–8 and 25–35 of the scenario.
+- §4.5: about −33.7 dBFS RMS at idle and −19 dBFS at full load with the defaults (water, modem, geiger; −34 / −21.7 with the fan), seconds 2–8 and 25–35 of the scenario.
 - §6: the budget table (prototype ~2.5–3% of a core, Rust ~1.4% on a desktop), the desktop per-block breakdown, and a Python/Rust side-by-side table. Absolute CPU % depends heavily on the machine, so compare both implementations on the same machine.
 
 To compare the two implementations, render both several times and comparing per-segment statistics. Neither is seeded, so samples never match.
@@ -50,8 +50,8 @@ Control-rate/audio-rate split: each block of 2048 samples by default (about 43 m
 - **Sources**: `LiveSource` (counter deltas from procfs, plus netlink in Rust, over the monotonic time that actually elapsed) and `SimSource` (a scripted scenario). Both must produce the same dict keys: `cpu, cores, ctxt, rx_bps, tx_bps, rx_pps, tx_pps, conns, retrans, link_event, link_iface, iface`. Event fields (`conns`, `retrans`, `link_event`) are deltas since the previous poll. Both implementations keep this contract, so don't change it casually.
 - **Layers**:
   - `Cpu`: a noise bed (`Water` or `Fan`, picked by `cpu-mode`, which is part of the `Mix` so a reload switches it; the silent bed skips rendering) plus the blade tone and per-core voices. `Engine` smooths its load and per-core inputs, so the layers never see raw metrics.
-  - `Crackle`, driven by context switches.
-  - `Net`, which handles continuous hiss plus discrete events.
+  - `Crackle`, driven by context switches (wooden knocks or Geiger clicks, picked by `ctxt-mode`, also in the `Mix`).
+  - `Net`, which handles continuous rx/tx (data hiss or dial-up `Modem`, picked by `net-mode`, part of the `Mix` like `cpu-mode`) plus discrete events.
 - **Continuous states vs. discrete events**: states use smoothed parameters with per-block linear gain `ramp()`s, which avoid zipper noise. Events go into a `OneShots` buffer, so sounds can cross block boundaries.
 - **Loudness model**: filtered noise passes through `Norm` (running-RMS normalization), and then each layer's explicit dB gain curve sets its level. Filter sweeps should change timbre, not loudness. `StateFilter` recomputes Butterworth coefficients every block but keeps the filter state (`zi`).
 - **Frequency bands per layer** are kept separate on purpose so layers don't mask each other: CPU sits low to mid, crackle low-mid (pitched knocks at 480–880 Hz, below the hiss), and network upper-mid to high. Unbounded quantities use `logmap` with **fixed** ranges and no auto-ranging (SPEC §2).
